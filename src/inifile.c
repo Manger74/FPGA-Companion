@@ -341,27 +341,29 @@ int inifile_read(char *name) {
 
       // check for direction/button mapping
       if(strncasecmp(buffer, "joymap ", 7) == 0) {
-	// parse entry like e.g. 'joymap 1=Down,Up,Left,Right,B,A', the inputs used for
-	// Up, Down, Left, Right, Button 1 and Button 2 of port 1
+	// parse entry like e.g. 'joymap 0079:0011=a1-,a1+,a0-,a0+,b2,b1', the inputs
+	// of gamepad 0079:0011 used for Up, Down, Left, Right, Button 1 and Button 2
 	char *p = buffer+7;
 	char *sl = ini_get_lvalue(&p);
 	char *sr = sl?ini_get_rvalue(p):NULL;
-	int port = sl?atoi(sl)-1:-1;
-	if(sr && port >= 0 && port < HID_JOYMAP_PORTS) {
-	  uint8_t src[HID_JOYMAP_FUNCS];
-	  int n = 0;
-	  while(sr && n < HID_JOYMAP_FUNCS) {
-	    char *next = strchr(sr, ',');
-	    if(next) *next++ = '\0';
-	    while(iswhite(*sr)) sr++;
-	    int m = hidkeys_get_btnmap(sr);
-	    if(!m || (m & (m-1))) break;     // exactly one input each
-	    src[n++] = __builtin_ctz(m);
-	    sr = next;
-	  }
-	  if(n == HID_JOYMAP_FUNCS) hid_set_joymap(port, src);
-	  else ini_debugf("Ignoring invalid joymap %d", port+1);
+	char *e;
+	unsigned long vid = sl?strtoul(sl, &e, 16):0, pid = 0;
+	if(sr && *e == ':') pid = strtoul(e+1, NULL, 16);
+
+	uint8_t src[HID_JOYMAP_FUNCS];
+	int n = 0;
+	while(sr && n < HID_JOYMAP_FUNCS) {
+	  char *next = strchr(sr, ',');
+	  if(next) *next++ = '\0';
+	  int in = hid_joymap_src_parse(sr);
+	  if(in < 0) break;
+	  src[n++] = in;
+	  sr = next;
 	}
+	if(n == HID_JOYMAP_FUNCS && hid_set_joymap(vid, pid, src))
+	  ini_debugf("joymap %04lx:%04lx", vid, pid);
+	else
+	  ini_debugf("Ignoring invalid joymap");
       }
 
       // check for button entry
@@ -531,23 +533,19 @@ int inifile_write(char *name) {
     }
 
     // export the direction/button mappings
+    uint16_t vid, pid;
     uint8_t src[HID_JOYMAP_FUNCS];
-    bool first = true;
-    for(int port=0;port<HID_JOYMAP_PORTS;port++) {
-      if(!hid_get_joymap(port, src)) continue;
-      if(first) f_puts("\n; direction and button mappings: up,down,left,right,button 1,button 2\n", &file);
-      first = false;
+    for(i=0;hid_get_joymap_index(i, &vid, &pid, src);i++) {
+      if(!i) f_puts("\n; direction and button mappings: up,down,left,right,button 1,button 2\n", &file);
 
-      char str[128];
-      int n = snprintf(str, sizeof(str), "joymap %d=", port+1);
+      char str[64];   // "joymap vvvv:pppp=" and six inputs like "a7+," or "b31,"
+      int n = sprintf(str, "joymap %04x:%04x=", vid, pid);
       for(int f=0;f<HID_JOYMAP_FUNCS;f++) {
-	char name[16];   // the longest name is "Right Shoulder"
-	if(!hidkeys_get_btnmap_str(name, 1<<src[f]))
-	  snprintf(name, sizeof(name), "$%x", 1<<src[f]);   // input without a name
-	n += snprintf(str+n, sizeof(str)-n, "%s%s", f?",":"", name);
+	if(f) str[n++] = ',';
+	n += hid_joymap_src_str(str+n, src[f]);
       }
+      strcpy(str+n, "\n");
       f_puts(str, &file);
-      f_puts("\n", &file);
     }
 
     f_puts("\n", &file);

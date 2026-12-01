@@ -66,27 +66,33 @@ button Select:Start=Left Shift:F9
 ## Direction and button mapping
 
 Some USB gamepads report their directions or buttons differently than
-expected, e.g. up and down are swapped or the wrong button fires. This can
-be fixed in the OSD under ```Settings``` → ```Button mapping``` (in the main
-menu if the core has no ```Settings``` menu). Select ```Port 1``` for the
-first gamepad or ```Port 2``` for the second one and press the requested
-functions on that gamepad one after the other:
+expected, e.g. up and down are swapped, the d-pad is not recognized or
+the wrong button fires. This can be fixed in the OSD under ```Settings```
+→ ```Button mapping``` (in the main menu if the core has no ```Settings```
+menu). Select ```Port 1``` for the first gamepad or ```Port 2``` for the
+second one and press the requested functions on that gamepad one after
+the other:
 
 ```Up``` ```Down``` ```Left``` ```Right``` ```Button 1``` ```Button 2```
 
-The mapping is used right away and saved in the core specific ini file.
-```ESC``` cancels without a change, ```DEL``` removes the mapping of that port.
-The ini file then contains a line listing the gamepad inputs used for these
-six functions in this order, e.g. for swapped up and down:
+Any button, axis or hat of the gamepad can be used. The mapping is stored
+for this gamepad model (its USB VID:PID), so it's used on either port and
+whenever the gamepad is plugged in again. It's used right away and saved in
+the core specific ini file. ```ESC``` cancels without a change, ```DEL```
+removes the mapping of that gamepad. The ini file then contains a line
+listing the inputs used for these six functions in this order:
 
 ```
-joymap 1=Down,Up,Left,Right,A,B
+joymap 0079:0011=a1-,a1+,a0-,a0+,b2,hu
 ```
 
-The input names are the ones listed under
-[Supported gamepad/joystick buttons](#supported-gamepadjoystick-buttons).
-Inputs used for a function are not reported on their own anymore, all other
-buttons work as before.
+```b0``` to ```b31``` are the buttons, ```a0-``` to ```a7+``` the low or
+high end of an axis and ```hu```, ```hd```, ```hl``` and ```hr``` the
+directions of the hat. All other directions and buttons work as before.
+
+> [!NOTE]
+> This works with USB HID gamepads on the RP2040 based companion. XInput
+> (Xbox) gamepads don't need it.
 
 ## Keyboard remapping
 

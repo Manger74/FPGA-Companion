@@ -1941,7 +1941,6 @@ static void menu_eject_drive(void) {
 
 static const char *joymap_funcs[HID_JOYMAP_FUNCS] = { "Up", "Down", "Left", "Right", "Button 1", "Button 2" };
 static char joymap_title[8];   // "Port 1"
-static int joymap_port;
 
 static void joymap_draw(int event);
 static const config_custom_t joymap_dialog = {
@@ -1980,22 +1979,26 @@ static void joymap_draw(int event) {
     return;
   }
 
-  if(event == MENU_EVENT_JOYMAP && step >= HID_JOYMAP_FUNCS) {
-    joymap_finish("Mapping saved");
+  if(event == MENU_EVENT_JOYMAP && (step < 0 || step >= HID_JOYMAP_FUNCS)) {
+    joymap_finish((step < 0)?"Too many mappings":"Mapping saved");
     return;
   }
 
-  if(event != MENU_EVENT_NONE || step >= HID_JOYMAP_FUNCS) return;
+  if(event != MENU_EVENT_NONE || step < 0 || step >= HID_JOYMAP_FUNCS) return;
 
-  char msg[48];
-  snprintf(msg, sizeof(msg), "Press: %s\n(%d/%d)\n\nESC=Cancel DEL=Clear",
-	   joymap_funcs[step], step+1, HID_JOYMAP_FUNCS);
+  // learning needs a USB gamepad as it is stored for its VID:PID
+  uint16_t vid, pid;
+  char msg[64];
+  if(!hid_joymap_learn_device(&vid, &pid))
+    snprintf(msg, sizeof(msg), "No USB gamepad\n\n\nESC=Cancel");
+  else
+    snprintf(msg, sizeof(msg), "Press: %s (%d/%d)\nGamepad %04x:%04x\n\nESC=Cancel DEL=Clear",
+	     joymap_funcs[step], step+1, HID_JOYMAP_FUNCS, vid, pid);
   menu_wrap_text(MENU_LINE_Y+MENU_ENTRY_H, msg);
 }
 
 static void joymap_open(int port) {
   menu_debugf("Button mapping port %d", port+1);
-  joymap_port = port;
   snprintf(joymap_title, sizeof(joymap_title), "Port %d", port+1);
 
   menu_push();
@@ -2071,8 +2074,11 @@ static void menu_handle_latin1(uint8_t code) {
   else if(code == 127 && menu_state && menu_state->type == MENU_TYPE_FILESELECTOR && fsel_state.cfgsel)
     menu_delcfg_open();                    // delete key in the list of configs
   else if(code == 127 && joymap_active()) {
-    hid_set_joymap(joymap_port, NULL);     // delete key while learning a port
-    joymap_finish("Mapping cleared");
+    uint16_t vid, pid;                     // delete key while learning a gamepad
+    if(hid_joymap_learn_device(&vid, &pid)) {
+      hid_set_joymap(vid, pid, NULL);
+      joymap_finish("Mapping cleared");
+    }
   }
   else if(code == 127)
     menu_eject_drive();                    // delete key on a drive

@@ -305,6 +305,10 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance, uint8_t const* desc_re
   /* check controller map for all joysticks found */
   for(int i=0;i<MAX_REPORT_PER_IFACE;i++) {
     if(hid_device[idx].report[i].desc.type == REPORT_TYPE_JOYSTICK) {
+      // the learned direction/button mapping is selected by VID/PID
+      hid_device[idx].report[i].desc.vid = desc.device.idVendor;
+      hid_device[idx].report[i].desc.pid = desc.device.idProduct;
+
       // lookup for VID/PID/Version
       const void *map = usb_controller_maps_find(desc.device.idVendor, desc.device.idProduct, desc.device.bcdDevice);
       

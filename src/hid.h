@@ -48,15 +48,20 @@ void hid_joystick_push(uint8_t index, uint8_t joy, uint8_t ax, uint8_t ay, uint8
 void hid_set_button_mapping(uint16_t btns, uint8_t key, uint8_t mod);
 bool hid_get_button_mapping_index(int index, uint16_t *btns, uint8_t *key, uint8_t *mod);
 
-// Direction and button mapping learned in the OSD. Each of the functions
-// Up, Down, Left, Right, Button 1 and Button 2 of a port takes its state
-// from one input bit 0..15 in the layout of the button mappings.
-#define HID_JOYMAP_PORTS  2
+// Direction and button mapping learned in the OSD for a gamepad (VID:PID).
+// Each of the functions Up, Down, Left, Right, Button 1 and Button 2 takes
+// its state from one raw input of the HID report: a button, an axis
+// direction or a hat direction.
+#define HID_JOYMAP_PORTS  2   // ports that can be learned
 #define HID_JOYMAP_FUNCS  6
-void hid_set_joymap(uint8_t port, const uint8_t *src);   // src NULL removes the mapping
-bool hid_get_joymap(uint8_t port, uint8_t *src);         // false if the port has none
-void hid_joymap_learn(int port);                         // start learning a port, -1 stops
-int hid_joymap_learn_step(void);                         // functions learned, HID_JOYMAP_FUNCS = done
+#define HID_JOYMAP_MAX    8   // gamepads with a mapping
+bool hid_set_joymap(uint16_t vid, uint16_t pid, const uint8_t *src);  // src NULL removes it
+bool hid_get_joymap_index(int index, uint16_t *vid, uint16_t *pid, uint8_t *src);
+int hid_joymap_src_str(char *str, uint8_t src);   // input name, e.g. "b3", "a1-", "hu"
+int hid_joymap_src_parse(const char *str);        // the input, -1 if invalid
+void hid_joymap_learn(int port);                  // start learning a port, -1 stops
+int hid_joymap_learn_step(void);                  // functions learned, HID_JOYMAP_FUNCS = done
+bool hid_joymap_learn_device(uint16_t *vid, uint16_t *pid);  // the gamepad being learned
 
 void hid_handle_event(void);
 
