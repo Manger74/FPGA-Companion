@@ -32,6 +32,7 @@
 #include "sysctrl.h"
 #include "debug.h"
 #include "mcu_hw.h"
+#include "hid.h"
 
 #ifdef ENABLE_BLUETOOTH
 #include "bluetooth.h"
@@ -1931,6 +1932,130 @@ static void menu_eject_drive(void) {
   menu_do(0);   // redraw
 }
 
+/* ============================================================================ */
+/* ===================== direction/button mapping (joymap) ==================== */
+/* ============================================================================ */
+
+// The user is asked for the six functions one after the other on the gamepad
+// of a port. The result is used right away and saved in the core's ini.
+
+static const char *joymap_funcs[HID_JOYMAP_FUNCS] = { "Up", "Down", "Left", "Right", "Button 1", "Button 2" };
+static char joymap_title[8];   // "Port 1"
+static int joymap_port;
+
+static void joymap_draw(int event);
+static const config_custom_t joymap_dialog = {
+  .label = joymap_title,
+  .length = NULL,
+  .hint = NULL,
+  .draw = joymap_draw
+};
+
+static bool joymap_active(void) {
+  return menu_state && menu_state->type == MENU_TYPE_CUSTOM && menu_state->custom == &joymap_dialog;
+}
+
+// the ini the save action of the core writes, or the config selected instead
+static const char *joymap_ini_name(void) {
+  for(config_action_t *a = cfg->actions; a; a = a->next)
+    for(config_action_command_t *c = a->commands; c; c = c->next)
+      if(c->code == CONFIG_ACTION_COMMAND_SAVE && c->filename)
+	return menu_cfgsel_save_name(c->filename);
+  return NULL;
+}
+
+// leave the dialog and save the mapping as it is now
+static void joymap_finish(const char *msg) {
+  hid_joymap_learn(-1);
+  menu_pop();
+  const char *ini = joymap_ini_name();
+  menu_draw_dialog(joymap_title, (ini && inifile_write((char*)ini) == 0)?msg:"Mapping not saved");
+}
+
+static void joymap_draw(int event) {
+  int step = hid_joymap_learn_step();
+
+  if(event == MENU_EVENT_BACK || event == MENU_EVENT_SELECT) {
+    hid_joymap_learn(-1);   // cancelled, the dialog is closed by the menu
+    return;
+  }
+
+  if(event == MENU_EVENT_JOYMAP && step >= HID_JOYMAP_FUNCS) {
+    joymap_finish("Mapping saved");
+    return;
+  }
+
+  if(event != MENU_EVENT_NONE || step >= HID_JOYMAP_FUNCS) return;
+
+  char msg[48];
+  snprintf(msg, sizeof(msg), "Press: %s\n(%d/%d)\n\nESC=Cancel DEL=Clear",
+	   joymap_funcs[step], step+1, HID_JOYMAP_FUNCS);
+  menu_wrap_text(MENU_LINE_Y+MENU_ENTRY_H, msg);
+}
+
+static void joymap_open(int port) {
+  menu_debugf("Button mapping port %d", port+1);
+  joymap_port = port;
+  snprintf(joymap_title, sizeof(joymap_title), "Port %d", port+1);
+
+  menu_push();
+  menu_state->type = MENU_TYPE_CUSTOM;
+  menu_state->custom = &joymap_dialog;
+  menu_state->selected = 0;
+  menu_state->scroll = 0;
+  hid_joymap_learn(port);
+}
+
+static void joymap_port1(void) { joymap_open(0); }
+static void joymap_port2(void) { joymap_open(1); }
+
+static const config_action_command_t joymap_exec[HID_JOYMAP_PORTS] = {
+  { .code = CONFIG_ACTION_COMMAND_EXEC, .exec = joymap_port1 },
+  { .code = CONFIG_ACTION_COMMAND_EXEC, .exec = joymap_port2 }
+};
+static const config_action_t joymap_action[HID_JOYMAP_PORTS] = {
+  { .name = "joymap1", .commands = (config_action_command_t*)&joymap_exec[0] },
+  { .name = "joymap2", .commands = (config_action_command_t*)&joymap_exec[1] }
+};
+static const config_button_t joymap_btn[HID_JOYMAP_PORTS] = {
+  { .label = "Port 1", .action = (config_action_t*)&joymap_action[0] },
+  { .label = "Port 2", .action = (config_action_t*)&joymap_action[1] }
+};
+static const config_menu_entry_t joymap_entries[HID_JOYMAP_PORTS] = {
+  { .type = CONFIG_MENU_ENTRY_BUTTON, .button = (config_button_t*)&joymap_btn[0],
+    .next = (config_menu_entry_t*)&joymap_entries[1] },
+  { .type = CONFIG_MENU_ENTRY_BUTTON, .button = (config_button_t*)&joymap_btn[1] }
+};
+static const config_menu_t joymap_menu = {
+  .label = "Button mapping",
+  .entries = (config_menu_entry_t*)joymap_entries
+};
+static config_menu_entry_t joymap_menu_entry = {   // in ram: linked into the core's menu
+  .type = CONFIG_MENU_ENTRY_MENU,
+  .menu = (config_menu_t*)&joymap_menu
+};
+
+static config_menu_t *menu_find_settings(config_menu_t *menu) {
+  for(config_menu_entry_t *me = menu->entries; me; me = me->next) {
+    if(me->type != CONFIG_MENU_ENTRY_MENU) continue;
+    if(me->menu->label && !strcasecmp(me->menu->label, "Settings")) return me->menu;
+    config_menu_t *m = menu_find_settings(me->menu);
+    if(m) return m;
+  }
+  return NULL;
+}
+
+// "Button mapping" is added at the end of the core's "Settings" menu or,
+// if it has none, at the end of the main menu
+static void joymap_menu_add(void) {
+  config_menu_t *menu = menu_find_settings(cfg->menu);
+  if(!menu) menu = cfg->menu;
+
+  config_menu_entry_t **me = &menu->entries;
+  while(*me) me = &(*me)->next;
+  *me = &joymap_menu_entry;
+}
+
 static void menu_handle_latin1(uint8_t code) {
   // this function receives lagtin1 encoded keyboard events and
   // is meant to be used for complex text input in custom dialogs  
@@ -1945,6 +2070,10 @@ static void menu_handle_latin1(uint8_t code) {
     menu_delcfg_key(code);
   else if(code == 127 && menu_state && menu_state->type == MENU_TYPE_FILESELECTOR && fsel_state.cfgsel)
     menu_delcfg_open();                    // delete key in the list of configs
+  else if(code == 127 && joymap_active()) {
+    hid_set_joymap(joymap_port, NULL);     // delete key while learning a port
+    joymap_finish("Mapping cleared");
+  }
   else if(code == 127)
     menu_eject_drive();                    // delete key on a drive
 }
@@ -2037,6 +2166,8 @@ void menu_init(void) {
 
   // a config was loaded, use that
   menu_debugf("Using configured menu");
+
+  joymap_menu_add();
 
   menu_debugf("Setting up variables");
   menu_setup_variables();

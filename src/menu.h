@@ -33,6 +33,7 @@
 #define MENU_EVENT_BLUETOOTH_PIN_CODE_REQUEST 19
 #define MENU_EVENT_NETWORK_GOT_IP       20
 #define MENU_EVENT_NETWORK_DISCONNECTED 21
+#define MENU_EVENT_JOYMAP       22  // a gamepad input was learned for the button mapping
 
 #define MENU_EVENT_KEY_LATIN1    256  // 256..511
 

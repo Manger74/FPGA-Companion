@@ -339,6 +339,31 @@ int inifile_read(char *name) {
 	}
       }
 
+      // check for direction/button mapping
+      if(strncasecmp(buffer, "joymap ", 7) == 0) {
+	// parse entry like e.g. 'joymap 1=Down,Up,Left,Right,B,A', the inputs used for
+	// Up, Down, Left, Right, Button 1 and Button 2 of port 1
+	char *p = buffer+7;
+	char *sl = ini_get_lvalue(&p);
+	char *sr = sl?ini_get_rvalue(p):NULL;
+	int port = sl?atoi(sl)-1:-1;
+	if(sr && port >= 0 && port < HID_JOYMAP_PORTS) {
+	  uint8_t src[HID_JOYMAP_FUNCS];
+	  int n = 0;
+	  while(sr && n < HID_JOYMAP_FUNCS) {
+	    char *next = strchr(sr, ',');
+	    if(next) *next++ = '\0';
+	    while(iswhite(*sr)) sr++;
+	    int m = hidkeys_get_btnmap(sr);
+	    if(!m || (m & (m-1))) break;     // exactly one input each
+	    src[n++] = __builtin_ctz(m);
+	    sr = next;
+	  }
+	  if(n == HID_JOYMAP_FUNCS) hid_set_joymap(port, src);
+	  else ini_debugf("Ignoring invalid joymap %d", port+1);
+	}
+      }
+
       // check for button entry
       if(strncasecmp(buffer, "key ", 4) == 0) {
 	// parse entry like e.g. 'key F11=X'	
@@ -500,11 +525,31 @@ int inifile_write(char *name) {
 	  hidkeys_get_modifier_name(str, to_mod);
 	  f_puts(str, &file);
 	}
-	f_puts(toname, &file);	
+	f_puts(toname, &file);
 	f_puts("\n", &file);
-      }      
+      }
     }
-      
+
+    // export the direction/button mappings
+    uint8_t src[HID_JOYMAP_FUNCS];
+    bool first = true;
+    for(int port=0;port<HID_JOYMAP_PORTS;port++) {
+      if(!hid_get_joymap(port, src)) continue;
+      if(first) f_puts("\n; direction and button mappings: up,down,left,right,button 1,button 2\n", &file);
+      first = false;
+
+      char str[128];
+      int n = snprintf(str, sizeof(str), "joymap %d=", port+1);
+      for(int f=0;f<HID_JOYMAP_FUNCS;f++) {
+	char name[16];   // the longest name is "Right Shoulder"
+	if(!hidkeys_get_btnmap_str(name, 1<<src[f]))
+	  snprintf(name, sizeof(name), "$%x", 1<<src[f]);   // input without a name
+	n += snprintf(str+n, sizeof(str)-n, "%s%s", f?",":"", name);
+      }
+      f_puts(str, &file);
+      f_puts("\n", &file);
+    }
+
     f_puts("\n", &file);
 
     ok = (f_error(&file) == 0);             // a line could not be written

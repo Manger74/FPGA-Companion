@@ -63,6 +63,31 @@ Shift-F9 use the following line:
 button Select:Start=Left Shift:F9
 ```
 
+## Direction and button mapping
+
+Some USB gamepads report their directions or buttons differently than
+expected, e.g. up and down are swapped or the wrong button fires. This can
+be fixed in the OSD under ```Settings``` → ```Button mapping``` (in the main
+menu if the core has no ```Settings``` menu). Select ```Port 1``` for the
+first gamepad or ```Port 2``` for the second one and press the requested
+functions on that gamepad one after the other:
+
+```Up``` ```Down``` ```Left``` ```Right``` ```Button 1``` ```Button 2```
+
+The mapping is used right away and saved in the core specific ini file.
+```ESC``` cancels without a change, ```DEL``` removes the mapping of that port.
+The ini file then contains a line listing the gamepad inputs used for these
+six functions in this order, e.g. for swapped up and down:
+
+```
+joymap 1=Down,Up,Left,Right,A,B
+```
+
+The input names are the ones listed under
+[Supported gamepad/joystick buttons](#supported-gamepadjoystick-buttons).
+Inputs used for a function are not reported on their own anymore, all other
+buttons work as before.
+
 ## Keyboard remapping
 
 Some keyboard lack certain important keys. This may be addressed using the

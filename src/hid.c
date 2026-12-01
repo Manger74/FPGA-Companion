@@ -180,6 +180,96 @@ bool hid_get_button_mapping_index(int index, uint16_t *btns, uint8_t *key, uint8
   return false;   // no mapped key
 }
 
+// ========= direction/button mapping learned in the OSD ============
+// The inputs are the 16 bits (btn_extra << 8) | joy as used by the
+// button mappings above. Each function takes the state of one of them.
+
+// bits in 'joy' of Up, Down, Left, Right, Button 1 and Button 2
+static const uint8_t joymap_func_bit[HID_JOYMAP_FUNCS] = { 3, 2, 1, 0, 4, 5 };
+static uint8_t joymap[HID_JOYMAP_PORTS][HID_JOYMAP_FUNCS];
+static volatile bool joymap_valid[HID_JOYMAP_PORTS];
+
+// last state of each port before mapping, the start of learning
+static uint16_t joymap_raw[HID_JOYMAP_PORTS];
+
+static struct {
+  volatile int8_t port;          // -1 = not learning
+  volatile uint8_t step;         // functions learned so far
+  uint8_t src[HID_JOYMAP_FUNCS];
+  uint16_t base;                 // inputs active at rest, ignored
+  bool wait_release;             // the last input must be released first
+} learn = { .port = -1 };
+
+void hid_set_joymap(uint8_t port, const uint8_t *src) {
+  if(port >= HID_JOYMAP_PORTS) return;
+  joymap_valid[port] = false;
+  if(!src) return;
+  memcpy(joymap[port], src, HID_JOYMAP_FUNCS);
+  joymap_valid[port] = true;
+}
+
+bool hid_get_joymap(uint8_t port, uint8_t *src) {
+  if(port >= HID_JOYMAP_PORTS || !joymap_valid[port]) return false;
+  memcpy(src, joymap[port], HID_JOYMAP_FUNCS);
+  return true;
+}
+
+void hid_joymap_learn(int port) {
+  learn.port = -1;
+  if(port < 0 || port >= HID_JOYMAP_PORTS) return;
+  learn.step = 0;
+  learn.base = joymap_raw[port];
+  learn.wait_release = false;
+  learn.port = port;
+}
+
+int hid_joymap_learn_step(void) {
+  return learn.step;
+}
+
+// Takes the next input that becomes active on its own. Inputs used before and
+// several inputs at once (e.g. a diagonal) are ignored.
+static void hid_joymap_learn_input(uint16_t raw) {
+  uint16_t active = raw & ~learn.base;
+
+  if(learn.wait_release) {
+    if(!active) learn.wait_release = false;
+    return;
+  }
+
+  if(!active || (active & (active-1)) || learn.step >= HID_JOYMAP_FUNCS) return;
+
+  uint8_t bit = __builtin_ctz(active);
+  for(int i=0;i<learn.step;i++)
+    if(learn.src[i] == bit) return;
+
+  usb_debugf("JOYMAP port %d: function %d = input %d", learn.port, learn.step, bit);
+  learn.src[learn.step] = bit;
+  learn.wait_release = true;
+
+  // all learned: the mapping is used right away
+  if(learn.step+1 == HID_JOYMAP_FUNCS) {
+    hid_set_joymap(learn.port, learn.src);
+    learn.port = -1;
+  }
+  learn.step++;
+  menu_notify(MENU_EVENT_JOYMAP);
+}
+
+// The six functions get the state of their inputs. These inputs are not
+// reported themselves anymore, all others are passed as they are.
+static uint16_t hid_joymap_apply(uint8_t port, uint16_t raw) {
+  uint16_t out = raw;
+  for(int i=0;i<HID_JOYMAP_FUNCS;i++)
+    out &= ~((1<<joymap[port][i]) | (1<<joymap_func_bit[i]));
+
+  for(int i=0;i<HID_JOYMAP_FUNCS;i++)
+    if(raw & (1<<joymap[port][i]))
+      out |= 1<<joymap_func_bit[i];
+
+  return out;
+}
+
 // keep a map of joysticks to be able to report
 // them individually
 static uint8_t joystick_map = 0;
@@ -509,6 +599,15 @@ void mouse_parse(const hid_report_t *report, __attribute__((unused)) struct hid_
 void hid_joystick_push(uint8_t index, uint8_t joy, uint8_t ax, uint8_t ay, uint8_t btn_extra) {
   usb_debugf("JOY%d: D %02x X %02x Y %02x EB %02x", index, joy, ax, ay, btn_extra);
 
+  // while a port is being learned in the OSD, its inputs go to the learning only
+  if(index < HID_JOYMAP_PORTS) {
+    joymap_raw[index] = (btn_extra << 8) | joy;
+    if(index == learn.port && osd_is_visible()) {
+      hid_joymap_learn_input(joymap_raw[index]);
+      return;
+    }
+  }
+
   // check if there's a gamepad menu button enabled in the config
   if(inifile_config_has("menu", "gamepad_trigger")) {
     int btn = inifile_config_get_int("menu", "gamepad_trigger", 0);
@@ -532,6 +631,13 @@ void hid_joystick_push(uint8_t index, uint8_t joy, uint8_t ax, uint8_t ay, uint8
     }
 
     last_detected = detected;
+  }
+
+  // the learned mapping, also used for the menu
+  if(index < HID_JOYMAP_PORTS && joymap_valid[index]) {
+    uint16_t mapped = hid_joymap_apply(index, (btn_extra << 8) | joy);
+    joy = mapped & 0xff;
+    btn_extra = mapped >> 8;
   }
 
   if(osd_is_visible()) {
