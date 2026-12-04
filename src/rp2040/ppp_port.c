@@ -394,6 +394,11 @@ bool ppp_port_listen(void) {
     const ip_addr_t *dns = dns_getserver(0);
     if(!ip_addr_isany(dns)) ppp_set_ipcp_dnsaddr(ppp, 0, ip_2_ip4(dns));
 
+    // server mode: send nothing until the peer's dialer sends its first LCP packet. Otherwise lwIP keeps
+    // sending LCP Configure-Requests down the serial line while nobody dials, and software on the Amiga
+    // that reads the serial port receives them (e.g. Sensible Soccer stops on a blank screen after its intro)
+    ppp_set_silent(ppp, 1);
+
     ended = false;
     err = ppp_listen(ppp);
   }
