@@ -80,3 +80,26 @@ would be accessed using the following command:
 atd darkforce-bbs.dyndns.org:1040  
 atd bbs.retro32.com:1337
 ```
+
+## PPP server
+
+With a Pico-W or Pico2-W the serial port of the core can also be used for
+a PPP connection, e.g. by the Amiga with Roadshow and ppp-serial.device.
+The session is started by one of:
+
+  - the OSD setting "Serial: PPP" of NanoMig (null modem, no dialing)
+  - dialing ```ATD*99#``` or ```ATDPPP``` via the AT interface
+
+The Companion must be connected to the network first. By default, the
+peer can only reach the Companion itself (192.168.253.1). To give it
+access to the local network and the internet assign it an unused address
+of the local network outside the DHCP range in config.ini:
+
+```
+[PPP]
+PEER=192.168.1.50
+```
+
+Only one PPP client is supported and there's no authentication. On the
+Pico-W don't run more than one FTP download from the Companion at a time
+via PPP.

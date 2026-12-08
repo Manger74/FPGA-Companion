@@ -61,6 +61,16 @@ static bool asix_unmount_in_progress = false;
 #include "lwip/dhcp.h"
 #include "lwip/apps/sntp.h"
 
+#ifdef ENABLE_PPP_SERVER
+#include "ppp_port.h"
+// The ppp server hands the dns server on to its peer, so the network must have been configured.
+// And an ATD connection must not use the serial port at the same time.
+bool mcu_hw_ppp_ready(void) {
+  return (network_status & NETWORK_STATUS_TCPIP_INIT) && !(network_status & NETWORK_STATUS_TCP_CONNECTED) &&
+    netif_default && !ip4_addr_isany_val(*netif_ip4_addr(netif_default));
+}
+#endif
+
 static err_t netif_asix_output(struct netif *netif, struct pbuf *p) {
   if(network_status == NETWORK_STATUS_UNINITIALIZED) return ERR_OK;
   
