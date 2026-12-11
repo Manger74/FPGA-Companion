@@ -47,6 +47,9 @@ bool mcu_hw_tcp_data(unsigned char byte);
 void mcu_hw_wifi_drop(void);
 
 void mcu_hw_asix_start(void);
+#ifdef ENABLE_ESP_WIFI_BRIDGE
+void mcu_hw_esp_bridge_poll(void);
+#endif
 
 // more generic wifi interface for use within companion itself
 typedef struct mcu_hw_scan_result_S {

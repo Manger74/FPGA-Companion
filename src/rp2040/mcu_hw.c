@@ -77,6 +77,9 @@ static void pio_usb_task(__attribute__((unused)) void *parms) {
   while(1) {
     for(int i=0;i<100;i++) {
       tuh_task();
+#ifdef ENABLE_ESP_WIFI_BRIDGE
+      mcu_hw_esp_bridge_poll();   // move queued frames to the ESP32 WiFi stick
+#endif
 #ifdef ENABLE_JTAG
 #ifdef ENABLE_USB_DEVICE
       tud_task();

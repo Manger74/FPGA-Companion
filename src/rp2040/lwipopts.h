@@ -72,7 +72,7 @@
 #define LWIP_DHCP_DOES_ACD_CHECK    0
 
 // enable PPP for wireless via esp32
-#if MISTLE_BOARD == 6
+#if MISTLE_BOARD == 6 && defined(USE_ESP32_PPP)
 #define PPP_SUPPORT                 1
 #define PPPOS_SUPPORT               1
 #endif

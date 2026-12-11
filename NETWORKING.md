@@ -9,6 +9,11 @@ certain USB Ethernet adapters. Adapters like the D-Link DUB-E100 based on
 the AX88772 family of chips are supported by both platforms. Additionally
 the BL616 supports adapters based on the RTL8152 chip family.
 
+The Dev25K variant of the RP2040/RP2350 firmware can also use a
+plain ESP32 USB stick (e.g. the ESP32-KEY) as a WiFi adapter. The stick
+needs the [ESP32 WiFi bridge](src/esp32_wifi_bridge) firmware and uses
+the same ```[WIFI]``` settings from ```config.ini``` described below.
+
 ## Use cases
 
 Currently the following use cases are implemented:

@@ -41,7 +41,14 @@
 #define ENABLE_JTAG
 #define ENABLE_USB_DEVICE
 #define ENABLE_SDIO
+// WiFi through an ESP32 USB stick (CDC ACM). The default is the ESP32
+// WiFi bridge (raw Ethernet frames, see src/esp32_wifi_bridge). Build with
+// -DUSE_ESP32_PPP to use the old PPP over serial dongle instead.
+#ifdef USE_ESP32_PPP
 #define ENABLE_PPP
+#else
+#define ENABLE_ESP_WIFI_BRIDGE
+#endif
 #elif MISTLE_BOARD == 7
 //#warning "Building for MiSTeryShieldPico2_TN20k"
 #define BOARD_NAME "ShieldPico2 TN20k"

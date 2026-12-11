@@ -1,0 +1,21 @@
+menu "esp32-wifi-tap"
+
+config LINK_BAUDRATE
+    int "UART baud rate to the host"
+    default 3000000
+    help
+        Must match the -b option of esp-tap. The CH343P handles up to 6 Mbaud,
+        the ESP32 UART up to 5 Mbaud. 3000000 is a safe default.
+
+config LINK_WIFI_SSID
+    string "Default WiFi SSID"
+    default ""
+    help
+        Used only if no credentials are stored in flash yet.
+        Normally set at runtime with: esp-tap -s SSID -p PASSWORD
+
+config LINK_WIFI_PASSWORD
+    string "Default WiFi password"
+    default ""
+
+endmenu

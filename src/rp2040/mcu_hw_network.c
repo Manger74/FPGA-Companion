@@ -51,7 +51,7 @@ static bool asix_unmount_in_progress = false;
 /* ======                   ASIX ethernet                        ========= */
 /* ======================================================================= */
 
-#if CFG_TUH_CDC 
+#if CFG_TUH_CDC && !defined(ENABLE_ESP_WIFI_BRIDGE)
 #define ENABLE_PPP
 #endif
 
@@ -372,7 +372,7 @@ void mcu_hw_asix_start(void) {
   xTaskCreate(asix_net_task, (char *)"asix_net_task", 2048, NULL, configMAX_PRIORITIES-10, NULL);
 }
   
-#if CFG_TUH_CDC 
+#ifdef ENABLE_PPP
 // Invoked when received new data
 void tuh_cdc_rx_cb(uint8_t idx) {
   static uint8_t buf[128];
@@ -439,12 +439,299 @@ void tuh_cdc_umount_cb(uint8_t idx) {
 }
 #endif
 
+/* ======================================================================= */
+/* ======        ESP32 WiFi bridge (raw Ethernet over USB CDC)    ======== */
+/* ======================================================================= */
+
+// An ESP32 stick (e.g. ESP32-KEY with CH343P USB UART) running the firmware
+// from src/esp32_wifi_bridge acts as a WiFi network card: it forwards raw
+// Ethernet frames between WiFi and the serial line (SLIP framed, CRC32, no
+// PPP). The Companion runs DHCP/ARP/TCP itself on a normal Ethernet netif.
+// Since a WiFi station may only send with its own MAC, the netif uses the
+// MAC the ESP32 reports.
+
+#ifdef ENABLE_ESP_WIFI_BRIDGE
+#include "../esp32_wifi_bridge/main/proto.h"
+#include "lwip/tcpip.h"
+#include "stream_buffer.h"
+#include "semphr.h"
+
+#define ESPB_TXBUF_SIZE 8192
+
+static struct netif espb_netif;
+static volatile int8_t espb_cdc = -1;      // CDC index of the mounted stick
+static bool espb_netif_added = false;
+static uint8_t espb_link = 0xff;           // last LINK_* reported by the ESP
+static bool espb_creds_checked = false;    // config.ini credentials compared
+static bool espb_at_pending = false;       // an atssid is waiting for the result
+static StreamBufferHandle_t espb_txbuf;    // SLIP encoded bytes towards the ESP
+static SemaphoreHandle_t espb_txlock;
+
+// SLIP encode one packet into the tx stream buffer. Callable from any task
+// (lwIP tcpip thread, USB task). The whole packet is dropped if it doesn't fit.
+static bool espb_send(uint8_t type, const uint8_t *data, size_t len) {
+  static uint8_t enc[2 * PKT_MAX + 2];
+  if(espb_cdc < 0 || !espb_txbuf || len > PKT_MAX - 5) return false;
+
+  xSemaphoreTake(espb_txlock, portMAX_DELAY);
+  uint8_t crc_le[4];
+  uint32_t crc = crc32_update(crc32_update(0, &type, 1), data, len);
+  for(int i = 0; i < 4; i++) crc_le[i] = crc >> (8 * i);
+
+  size_t n = 0;
+  enc[n++] = SLIP_END;
+  const uint8_t *parts[3] = { &type, data, crc_le };
+  const size_t lens[3] = { 1, len, 4 };
+  for(int k = 0; k < 3; k++) {
+    for(size_t i = 0; i < lens[k]; i++) {
+      uint8_t c = parts[k][i];
+      if(c == SLIP_END)      { enc[n++] = SLIP_ESC; enc[n++] = SLIP_ESC_END; }
+      else if(c == SLIP_ESC) { enc[n++] = SLIP_ESC; enc[n++] = SLIP_ESC_ESC; }
+      else                   { enc[n++] = c; }
+    }
+  }
+  enc[n++] = SLIP_END;
+
+  bool ok = xStreamBufferSpacesAvailable(espb_txbuf) >= n;
+  if(ok) xStreamBufferSend(espb_txbuf, enc, n, 0);
+  xSemaphoreGive(espb_txlock);
+  return ok;
+}
+
+// called from the USB task loop: TinyUSB is only touched from there
+void mcu_hw_esp_bridge_poll(void) {
+  static uint8_t chunk[256];
+  static size_t chunk_len = 0, chunk_ofs = 0;
+  int8_t idx = espb_cdc;
+  if(idx < 0 || !espb_txbuf) { chunk_len = chunk_ofs = 0; return; }
+
+  bool wrote = false;
+  for(;;) {
+    if(chunk_ofs == chunk_len) {
+      chunk_len = xStreamBufferReceive(espb_txbuf, chunk, sizeof(chunk), 0);
+      chunk_ofs = 0;
+      if(!chunk_len) break;
+    }
+    uint32_t w = tuh_cdc_write(idx, chunk + chunk_ofs, chunk_len - chunk_ofs);
+    if(!w) break;                          // cdc fifo full, continue next poll
+    chunk_ofs += w;
+    wrote = true;
+  }
+  if(wrote) tuh_cdc_write_flush(idx);
+}
+
+static err_t espb_linkoutput(__attribute__((unused)) struct netif *netif, struct pbuf *p) {
+  static uint8_t frame[ETH_MAX_FRAME];
+  if(espb_link != LINK_UP) return ERR_OK;
+  if(p->tot_len < 14 || p->tot_len > ETH_MAX_FRAME) return ERR_OK;
+  pbuf_copy_partial(p, frame, p->tot_len, 0);   // tcpip thread only, so static is fine
+  espb_send(PKT_ETH, frame, p->tot_len);         // full buffer: dropped, TCP retransmits
+  return ERR_OK;
+}
+
+static err_t espb_netif_init(struct netif *netif) {
+  netif->linkoutput = espb_linkoutput;
+  netif->output     = etharp_output;
+  netif->mtu        = 1500;
+  netif->flags      = NETIF_FLAG_BROADCAST | NETIF_FLAG_ETHARP | NETIF_FLAG_ETHERNET | NETIF_FLAG_IGMP | NETIF_FLAG_MLD6;
+  netif->name[0]    = 'w';
+  netif->name[1]    = '0';
+  return ERR_OK;
+}
+
+static void espb_send_credentials(const char *ssid, const char *key) {
+  uint8_t buf[100];
+  size_t sl = strlen(ssid), kl = key ? strlen(key) : 0;
+  if(sl > 32 || kl > 64) return;
+  memcpy(buf, ssid, sl + 1);
+  if(kl) memcpy(buf + sl + 1, key, kl);
+  buf[sl + 1 + kl] = 0;
+  espb_send(PKT_SET_WIFI, buf, sl + kl + 2);
+}
+
+static void espb_handle_status(const uint8_t *d, size_t len) {
+  if(len < sizeof(pkt_status_t)) return;
+  pkt_status_t st;
+  memcpy(&st, d, sizeof(st));
+  int ssid_len = (int)(len - sizeof(st));
+  const char *ssid = (const char *)d + sizeof(st);
+
+  // first status: the ESP tells us the MAC we have to use
+  if(!espb_netif_added) {
+    if(!(network_status & NETWORK_STATUS_TCPIP_INIT)) {
+      usb_debugf("ESP32 WiFi: TCP stack not initialized yet");
+      return;
+    }
+    usb_debugf("ESP32 WiFi: MAC %02x:%02x:%02x:%02x:%02x:%02x",
+	       st.mac[0], st.mac[1], st.mac[2], st.mac[3], st.mac[4], st.mac[5]);
+    LOCK_TCPIP_CORE();
+    memcpy(espb_netif.hwaddr, st.mac, ETH_HWADDR_LEN);
+    espb_netif.hwaddr_len = ETH_HWADDR_LEN;
+    netif_add(&espb_netif, IP4_ADDR_ANY, IP4_ADDR_ANY, IP4_ADDR_ANY, NULL,
+	      espb_netif_init, tcpip_input);
+    netif_up(&espb_netif);                 // link stays down until WiFi is connected
+    UNLOCK_TCPIP_CORE();
+    espb_netif_added = true;
+  }
+
+  // push the credentials from config.ini if the stick has others
+  if(!espb_creds_checked && inifile_config_is_read()) {
+    espb_creds_checked = true;
+    if(inifile_config_has("wifi", "ssid")) {
+      char *cssid = inifile_config_get_str("wifi", "ssid");
+      char *ckey = inifile_config_has("wifi", "pass") ? inifile_config_get_str("wifi", "pass") : "";
+      if((int)strlen(cssid) != ssid_len || memcmp(cssid, ssid, ssid_len)) {
+	usb_debugf("ESP32 WiFi: storing WiFi '%s' from config.ini", cssid);
+	network_status |= NETWORK_STATUS_WIFI_AUTO;
+	espb_send_credentials(cssid, ckey);
+	return;                            // wait for the status after reconnect
+      }
+    }
+  }
+
+  if(st.link == espb_link) return;
+  espb_link = st.link;
+
+  LOCK_TCPIP_CORE();
+  if(st.link == LINK_UP) {
+    usb_debugf("ESP32 WiFi: connected to '%.*s', channel %u, %d dBm", ssid_len, ssid, st.channel, st.rssi);
+    netif_set_link_up(&espb_netif);
+  } else {
+    if(st.link == LINK_CONNECTING)
+      usb_debugf("ESP32 WiFi: connecting to '%.*s' (last reason %u)", ssid_len, ssid, st.reason);
+    else
+      usb_debugf("ESP32 WiFi: no WiFi configured");
+    netif_set_link_down(&espb_netif);
+  }
+  UNLOCK_TCPIP_CORE();
+
+  if(espb_at_pending && st.link == LINK_UP) {
+    at_wifi_puts("\r\nConnected\r\n");
+    espb_at_pending = false;
+  }
+}
+
+static void espb_handle_packet(uint8_t *pkt, size_t n) {
+  if(n < 5) return;
+  uint32_t want = pkt[n-4] | pkt[n-3] << 8 | pkt[n-2] << 16 | (uint32_t)pkt[n-1] << 24;
+  n -= 4;
+  if(crc32_update(0, pkt, n) != want) return;   // e.g. ROM boot messages
+
+  uint8_t *d = pkt + 1;
+  size_t len = n - 1;
+  switch(pkt[0]) {
+  case PKT_ETH:
+    if(espb_netif_added && espb_link == LINK_UP && len >= 14) {
+      struct pbuf *p = pbuf_alloc(PBUF_RAW, len, PBUF_POOL);
+      if(p) {
+	pbuf_take(p, d, len);
+	if(espb_netif.input(p, &espb_netif) != ERR_OK)
+	  pbuf_free(p);
+      }
+    }
+    break;
+  case PKT_STATUS:
+    espb_handle_status(d, len);
+    break;
+  case PKT_LOG:
+    usb_debugf("ESP32: %.*s", (int)len, (char *)d);
+    break;
+  }
+}
+
+// Invoked when received new data
+void tuh_cdc_rx_cb(uint8_t idx) {
+  static uint8_t buf[256];
+  static uint8_t pkt[PKT_MAX];
+  static size_t pn = 0;
+  static bool esc = false, overflow = false;
+  uint32_t count;
+
+  while((count = tuh_cdc_read(idx, buf, sizeof(buf))) > 0) {
+    for(uint32_t i = 0; i < count; i++) {
+      uint8_t c = buf[i];
+      if(c == SLIP_END) {
+	if(pn && !overflow) espb_handle_packet(pkt, pn);
+	pn = 0; esc = false; overflow = false;
+	continue;
+      }
+      if(esc) {
+	c = (c == SLIP_ESC_END) ? SLIP_END : (c == SLIP_ESC_ESC) ? SLIP_ESC : c;
+	esc = false;
+      } else if(c == SLIP_ESC) {
+	esc = true;
+	continue;
+      }
+      if(pn < sizeof(pkt)) pkt[pn++] = c; else overflow = true;
+    }
+  }
+}
+
+void tuh_cdc_mount_cb(uint8_t idx) {
+  tuh_itf_info_t itf_info = { 0 };
+  tuh_cdc_itf_get_info(idx, &itf_info);
+  usb_debugf("CDC%d mounted: address = %u, itf_num = %u, using it as ESP32 WiFi bridge",
+	     idx, itf_info.daddr, itf_info.desc.bInterfaceNumber);
+
+  if(!espb_txbuf) {
+    espb_txbuf = xStreamBufferCreate(ESPB_TXBUF_SIZE, 1);
+    espb_txlock = xSemaphoreCreateMutex();
+  }
+  xStreamBufferReset(espb_txbuf);
+  espb_link = 0xff;
+  espb_creds_checked = false;
+  espb_cdc = idx;
+
+  // the ESP sends its status every 2 seconds anyway, ask right away
+  espb_send(PKT_GET_STATUS, NULL, 0);
+}
+
+void tuh_cdc_umount_cb(uint8_t idx) {
+  usb_debugf("CDC%d unmounted, ESP32 WiFi bridge gone", idx);
+  espb_cdc = -1;
+  espb_link = 0xff;
+  espb_at_pending = false;
+
+  if(espb_netif_added) {
+    asix_unmount_in_progress = true;
+    LOCK_TCPIP_CORE();
+    netif_set_link_down(&espb_netif);
+    netif_set_down(&espb_netif);
+    netif_remove(&espb_netif);
+    UNLOCK_TCPIP_CORE();
+    asix_unmount_in_progress = false;
+    espb_netif_added = false;
+    menu_notify(MENU_EVENT_NETWORK_DISCONNECTED);
+  }
+}
+
+void mcu_hw_wifi_scan(void) {
+  at_wifi_puts("WiFi scan not supported by the ESP32 WiFi stick\r\n");
+}
+
+bool mcu_hw_wifi_connect(char *ssid, char *key) {
+  if(espb_cdc < 0) {
+    at_wifi_puts("No ESP32 WiFi stick connected\r\n");
+    return false;
+  }
+  if(!(network_status & NETWORK_STATUS_WIFI_AUTO)) {
+    at_wifi_puts("Connecting...");
+    espb_at_pending = true;
+  }
+  espb_link = 0xff;                        // report the next status
+  espb_send_credentials(ssid, key);
+  return true;
+}
+#endif // ENABLE_ESP_WIFI_BRIDGE
+
 
 /* ========================================================================= */
 /* ======                              WiFi                           ====== */
 /* ========================================================================= */
 
-#ifndef ENABLE_WIFI
+#if defined(ENABLE_ESP_WIFI_BRIDGE)
+// mcu_hw_wifi_scan() and mcu_hw_wifi_connect() are part of the ESP32 WiFi bridge above
+#elif !defined(ENABLE_WIFI)
 void mcu_hw_wifi_scan(void) {
   at_wifi_puts("WiFi not available\r\n");
 }

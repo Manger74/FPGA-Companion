@@ -154,6 +154,7 @@
 // DTR ( bit 0), RTS (bit 1)
 #define CFG_TUH_CDC_LINE_CONTROL_ON_ENUM    0x03
 
+#ifdef USE_ESP32_PPP
 // TX buffer should be able to hold an IP packet
 // RX buffer not an issue since PPP can handle fragmented input
 #define CFG_TUH_CDC_TX_BUFSIZE 2048
@@ -161,6 +162,13 @@
 // Set Line Coding on enumeration/mounted, value for cdc_line_coding_t
 // bit rate = 115200, 1 stop bit, no parity, 8 bit data width
 #define CFG_TUH_CDC_LINE_CODING_ON_ENUM   { 115200, CDC_LINE_CONDING_STOP_BITS_1, CDC_LINE_CODING_PARITY_NONE, 8 }
+#else
+// ESP32 WiFi bridge (src/esp32_wifi_bridge): SLIP framed Ethernet frames.
+// The baud rate must match CONFIG_LINK_BAUDRATE of the ESP32 firmware.
+#define CFG_TUH_CDC_TX_BUFSIZE 2048
+#define CFG_TUH_CDC_RX_BUFSIZE 2048
+#define CFG_TUH_CDC_LINE_CODING_ON_ENUM   { 3000000, CDC_LINE_CONDING_STOP_BITS_1, CDC_LINE_CODING_PARITY_NONE, 8 }
+#endif
 
 #endif
    
