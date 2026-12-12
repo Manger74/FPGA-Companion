@@ -261,7 +261,15 @@ static void uart_rx_task(void *arg)
     bool esc = false, overflow = false;
 
     for (;;) {
-        int r = uart_read_bytes(LINK_UART, chunk, sizeof(chunk), pdMS_TO_TICKS(20));
+        /* Wait for the first byte, then take only what is already there:
+         * asking for a full chunk would stall a frame's tail until the timeout. */
+        int r = uart_read_bytes(LINK_UART, chunk, 1, portMAX_DELAY);
+        if (r == 1) {
+            size_t avail = 0;
+            uart_get_buffered_data_len(LINK_UART, &avail);
+            if (avail > sizeof(chunk) - 1) avail = sizeof(chunk) - 1;
+            if (avail) r += uart_read_bytes(LINK_UART, chunk + 1, avail, 0);
+        }
         for (int i = 0; i < r; i++) {
             uint8_t c = chunk[i];
             if (c == SLIP_END) {

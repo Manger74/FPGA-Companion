@@ -7,9 +7,9 @@ secs = float(sys.argv[2]) if len(sys.argv) > 2 else 10
 
 
 def upload():
-    s = socket.create_connection((ip, 5001), timeout=10)
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
-    data, n, t0 = b"x" * 65536, 0, time.time()
+    s = socket.create_connection((ip, 5001), timeout=60)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 64 * 1024)
+    data, n, t0 = b"x" * 8192, 0, time.time()
     while time.time() - t0 < secs:
         s.sendall(data)
         n += len(data)
@@ -20,7 +20,7 @@ def upload():
 
 
 def download():
-    s = socket.create_connection((ip, 5002), timeout=10)
+    s = socket.create_connection((ip, 5002), timeout=60)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
     n, t0 = 0, time.time()
     while time.time() - t0 < secs:

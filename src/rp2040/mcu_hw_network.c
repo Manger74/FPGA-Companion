@@ -456,7 +456,7 @@ void tuh_cdc_umount_cb(uint8_t idx) {
 #include "stream_buffer.h"
 #include "semphr.h"
 
-#define ESPB_TXBUF_SIZE 8192
+#define ESPB_TXBUF_SIZE (32 * 1024)   // holds a whole TCP send window (lwipopts.h)
 
 static struct netif espb_netif;
 static volatile int8_t espb_cdc = -1;      // CDC index of the mounted stick

@@ -46,7 +46,25 @@
 #define TCP_SND_BUF                 (MAX_CONCURRENT_CX_HINT * TCP_MSS)
 #define TCP_SND_QUEUELEN            ((4 * (TCP_SND_BUF) + (TCP_MSS - 1)) / (TCP_MSS))
 #define TCP_LISTEN_BACKLOG          1
+
+// ESP32 WiFi bridge (Dev25K): the serial WiFi link has a round trip of
+// 150 ms and more. With 6 segments in flight that caps TCP at ~30 KB/s,
+// so allow more data in flight.
+#if MISTLE_BOARD == 6 && !defined(USE_ESP32_PPP)
+#undef  MEM_SIZE
+#define MEM_SIZE                    (32 * 1024)
+#undef  TCP_SND_BUF
+#define TCP_SND_BUF                 (16 * TCP_MSS)
+#undef  TCP_WND
+#define TCP_WND                     (12 * TCP_MSS)
+#undef  PBUF_POOL_SIZE
+#define PBUF_POOL_SIZE              32
+#endif
 #define MEMP_NUM_TCP_SEG            32
+#if MISTLE_BOARD == 6 && !defined(USE_ESP32_PPP)
+#undef  MEMP_NUM_TCP_SEG
+#define MEMP_NUM_TCP_SEG            TCP_SND_QUEUELEN
+#endif
 #define MEMP_NUM_NETCONN            8
 #define MEMP_NUM_TCP_PCB            (MAX_CONCURRENT_CX_HINT)
 #define MEMP_NUM_TCP_PCB_LISTEN     (NUM_SERVER_HINT)
