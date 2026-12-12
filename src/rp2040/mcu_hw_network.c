@@ -539,6 +539,37 @@ static err_t espb_netif_init(struct netif *netif) {
   return ERR_OK;
 }
 
+// Throughput test without SD card or FTP involved (PC tool: speedtest.py):
+// TCP 5001 discards everything (PC -> Companion), 5002 sends until the PC
+// closes (Companion -> PC). Results also go to the debug log.
+#include "lwip/sockets.h"
+static void espb_speed_task(void *arg) {
+  int port = (int)(uintptr_t)arg;
+  static uint8_t buf[2][1460];
+  uint8_t *b = buf[port == 5002];
+  memset(b, 'x', sizeof(buf[0]));
+  int ls = lwip_socket(AF_INET, SOCK_STREAM, 0);
+  struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port) };
+  a.sin_addr.s_addr = htonl(INADDR_ANY);
+  if(ls < 0 || lwip_bind(ls, (struct sockaddr *)&a, sizeof(a)) < 0 || lwip_listen(ls, 1) < 0) {
+    usb_debugf("speedtest: port %d failed", port);
+    vTaskDelete(NULL);
+  }
+  for(;;) {
+    int s = lwip_accept(ls, NULL, NULL);
+    if(s < 0) { vTaskDelay(pdMS_TO_TICKS(100)); continue; }
+    uint32_t bytes = 0;
+    TickType_t t0 = xTaskGetTickCount();
+    int r;
+    if(port == 5001) while((r = lwip_recv(s, b, sizeof(buf[0]), 0)) > 0) bytes += r;
+    else             while((r = lwip_send(s, b, sizeof(buf[0]), 0)) > 0) bytes += r;
+    uint32_t ms = (xTaskGetTickCount() - t0) * portTICK_PERIOD_MS;
+    usb_debugf("speedtest %s: %lu bytes in %lu ms = %lu bytes/s", port == 5001 ? "PC->Companion" : "Companion->PC",
+	       (unsigned long)bytes, (unsigned long)ms, ms ? (unsigned long)((uint64_t)bytes * 1000 / ms) : 0);
+    lwip_close(s);
+  }
+}
+
 static void espb_send_credentials(const char *ssid, const char *key) {
   uint8_t buf[100];
   size_t sl = strlen(ssid), kl = key ? strlen(key) : 0;
@@ -572,6 +603,13 @@ static void espb_handle_status(const uint8_t *d, size_t len) {
     netif_up(&espb_netif);                 // link stays down until WiFi is connected
     UNLOCK_TCPIP_CORE();
     espb_netif_added = true;
+
+    static bool speed_started = false;
+    if(!speed_started) {
+      speed_started = true;
+      xTaskCreate(espb_speed_task, "speed_up", 1024, (void *)5001, configMAX_PRIORITIES-10, NULL);
+      xTaskCreate(espb_speed_task, "speed_down", 1024, (void *)5002, configMAX_PRIORITIES-10, NULL);
+    }
   }
 
   // push the credentials from config.ini if the stick has others
