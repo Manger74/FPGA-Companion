@@ -665,9 +665,9 @@ static void espb_handle_status(const uint8_t *d, size_t len) {
       usb_debugf("ESP32 WiFi: TCP stack not initialized yet");
       return;
     }
-    // config.ini decides DHCP or static setup, and the OSD can only show the
-    // IP address once the core is up: wait for it (status repeats every 2 s)
-    if(!inifile_config_is_read()) return;
+    // Don't wait for config.ini here: an address that arrives late, while
+    // the core starts, gets lost in the OSD. One that arrives before the
+    // menu exists is shown later (menu_notify_ip())
     usb_debugf("ESP32 WiFi: MAC %02x:%02x:%02x:%02x:%02x:%02x",
 	       st.mac[0], st.mac[1], st.mac[2], st.mac[3], st.mac[4], st.mac[5]);
     LOCK_TCPIP_CORE();
@@ -690,6 +690,19 @@ static void espb_handle_status(const uint8_t *d, size_t len) {
   // push the credentials from config.ini if the stick has others
   if(!espb_creds_checked && inifile_config_is_read()) {
     espb_creds_checked = true;
+
+    // the interface may have started DHCP before config.ini was read
+    if(inifile_config_get_int("network", "mode", 1) != 1) {
+      ip_addr_t ipaddr, netmask, gw;
+      ip_addr_set_ip4_u32(&ipaddr, htonl(inifile_config_get_ip("network", "ip", 0xc0a80002)));
+      ip_addr_set_ip4_u32(&netmask, htonl(inifile_config_get_ip("network", "mask", 0xffffff00)));
+      ip_addr_set_ip4_u32(&gw, htonl(inifile_config_get_ip("network", "gw", 0xc0a80001)));
+      LOCK_TCPIP_CORE();
+      dhcp_stop(&espb_netif);
+      netif_set_addr(&espb_netif, ip_2_ip4(&ipaddr), ip_2_ip4(&netmask), ip_2_ip4(&gw));
+      netif_set_static_dns();
+      UNLOCK_TCPIP_CORE();
+    }
     if(inifile_config_has("wifi", "ssid")) {
       char *cssid = inifile_config_get_str("wifi", "ssid");
       char *ckey = inifile_config_has("wifi", "pass") ? inifile_config_get_str("wifi", "pass") : "";
