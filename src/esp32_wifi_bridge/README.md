@@ -6,7 +6,7 @@ the FPGA Companion. It was written for the
 CH343P USB UART), but any ESP32 board with a USB UART works.
 
 ```
-WiFi AP <~~~> ESP32 (WiFi STA, no IP stack) <-- UART 3 Mbaud --> USB UART <-- USB --> Companion (lwIP netif "w0")
+WiFi AP <~~~> ESP32 (WiFi STA, no IP stack) <-- UART 460800 baud --> USB UART <-- USB --> Companion (lwIP netif "w0")
 ```
 
 Unlike the older PPP dongle approach, the ESP32 does not run an IP
@@ -44,7 +44,7 @@ idf.py -p /dev/ttyACM0 flash
 ```
 
 UART0 carries the binary protocol, so the firmware prints no console
-log. The baud rate (default 3000000) must match
+log. The baud rate (default 460800) must match
 `CFG_TUH_CDC_LINE_CODING_ON_ENUM` in `src/rp2040/tusb_config.h`.
 
 ## Use with the Companion
@@ -59,7 +59,13 @@ the stick when the stick reports a different SSID; the stick keeps them
 in flash. The AT command `atssid <ssid>,<passphrase>` works as well.
 `atscan` is not supported.
 
-Throughput at 3 Mbaud is roughly 2.5 Mbit/s per direction.
+The Companion's PIO USB host moves at most one 64 byte packet per
+endpoint and 1 ms frame, i.e. about 64 KB/s. There is no flow control
+between the ESP32 and the USB UART, so a faster UART overruns the USB
+UART's buffer, frames get lost and TCP falls back to retransmission
+timeouts (about 10 KB/s at 3 Mbaud). 460800 baud (about 46 KB/s) stays
+below that limit. On a PC with a real USB host, much higher rates work
+(`CONFIG_LINK_BAUDRATE` up to 3000000 together with `esp-tap -b`).
 
 ## Testing on a Linux PC
 

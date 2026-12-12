@@ -1,0 +1,39 @@
+Fertige Firmware: ESP32-WLAN-Stick am FPGA-Companion (Dev25K)
+=============================================================
+
+Inhalt
+------
+  fpga_companion_DEV25K_espwifi.uf2   Companion-Firmware (RP2350 / Pico 2, -DBOARD=DEV25K)
+  bootloader.bin                      ESP32-Stick: Bootloader        -> Adresse 0x1000
+  partition-table.bin                 ESP32-Stick: Partitionstabelle -> Adresse 0x8000
+  esp32_wifi_tap.bin                  ESP32-Stick: WLAN-Bridge       -> Adresse 0x10000
+
+Beide Seiten arbeiten mit 460800 Baud. Stick und Companion muessen
+immer zusammen aktualisiert werden.
+
+1. ESP32-Stick flashen (Windows)
+--------------------------------
+  py -m pip install esptool
+  py -m esptool --chip esp32 -p COM5 -b 921600 write_flash 0x1000 bootloader.bin 0x8000 partition-table.bin 0x10000 esp32_wifi_tap.bin
+
+  - COM5 durch den Port aus dem Geraete-Manager ersetzen ("USB-SERIAL CH343").
+  - Normalerweise ist kein Boot-Modus noetig. Bei "Failed to connect" die
+    BOOT-Taste gedrueckt halten, waehrend der Befehl startet.
+  - Bei Uebertragungsfehlern -b 460800 verwenden.
+
+2. Companion flashen
+--------------------
+  BOOTSEL-Taste gedrueckt halten, Companion per USB anstecken und
+  fpga_companion_DEV25K_espwifi.uf2 auf das Laufwerk "RP2350" ziehen.
+
+3. Anschliessen und WLAN einrichten
+-----------------------------------
+  Stick in den USB-Host-Port des Companion stecken (dort, wo sonst Tastatur
+  oder LAN-Adapter haengen). In der config.ini auf der SD-Karte:
+
+    [WIFI]
+    SSID=DeinWLAN
+    PASS=DeinPasswort
+
+  Der ESP32 kann nur 2,4 GHz. Die IP-Adresse erscheint kurz im OSD.
+  Durchsatz: etwa 40 KB/s (Grenze ist der PIO-USB-Host des Companion).

@@ -1,7 +1,7 @@
 /*
  * esp-tap: turns the ESP32-KEY serial port into a Linux Ethernet (TAP) interface.
  *
- *   sudo ./esp-tap [-d /dev/ttyACM0] [-b 3000000] [-i esptap0] [-s SSID -p PASS] [-v]
+ *   sudo ./esp-tap [-d /dev/ttyACM0] [-b 460800] [-i esptap0] [-s SSID -p PASS] [-v]
  *
  * The TAP interface gets the ESP's WiFi STA MAC and follows the WiFi link
  * state (carrier). Then use it like any NIC: dhclient / NetworkManager / ip.
@@ -234,7 +234,7 @@ static void usage(void)
     fprintf(stderr,
         "usage: esp-tap [-d DEVICE] [-b BAUD] [-i IFNAME] [-s SSID [-p PASSWORD]] [-v]\n"
         "  -d  serial device       (default /dev/ttyACM0)\n"
-        "  -b  baud rate           (default 3000000, must match firmware)\n"
+        "  -b  baud rate           (default 460800, must match firmware)\n"
         "  -i  TAP interface name  (default esptap0)\n"
         "  -s  store new WiFi SSID on the ESP (kept in its flash)\n"
         "  -p  WiFi password for -s\n"
@@ -245,7 +245,7 @@ static void usage(void)
 int main(int argc, char **argv)
 {
     const char *dev = "/dev/ttyACM0", *ssid = NULL, *pass = "";
-    int baud = 3000000, c;
+    int baud = 460800, c;
     while ((c = getopt(argc, argv, "d:b:i:s:p:vh")) != -1) {
         switch (c) {
         case 'd': dev = optarg; break;

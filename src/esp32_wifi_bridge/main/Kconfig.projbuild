@@ -2,10 +2,11 @@ menu "esp32-wifi-tap"
 
 config LINK_BAUDRATE
     int "UART baud rate to the host"
-    default 3000000
+    default 460800
     help
         Must match the -b option of esp-tap. The CH343P handles up to 6 Mbaud,
-        the ESP32 UART up to 5 Mbaud. 3000000 is a safe default.
+        the ESP32 UART up to 5 Mbaud. The default 460800 stays below the
+        ~64 KB/s the Companion's PIO USB host can move; on a PC 3000000 works.
 
 config LINK_WIFI_SSID
     string "Default WiFi SSID"
