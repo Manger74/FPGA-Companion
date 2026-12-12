@@ -729,8 +729,12 @@ void tuh_cdc_mount_cb(uint8_t idx) {
   espb_netif_remove();
 
   if(!espb_txbuf) {
-    espb_txbuf = xStreamBufferCreate(ESPB_TXBUF_SIZE, 1);
-    espb_txlock = xSemaphoreCreateMutex();
+    // static: 32 KB would eat a large part of the FreeRTOS heap (configTOTAL_HEAP_SIZE)
+    static uint8_t storage[ESPB_TXBUF_SIZE + 1];
+    static StaticStreamBuffer_t sb;
+    static StaticSemaphore_t lock;
+    espb_txbuf = xStreamBufferCreateStatic(ESPB_TXBUF_SIZE, 1, storage, &sb);
+    espb_txlock = xSemaphoreCreateMutexStatic(&lock);
   }
   xStreamBufferReset(espb_txbuf);
   espb_link = 0xff;
