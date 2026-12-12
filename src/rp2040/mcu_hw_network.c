@@ -667,11 +667,28 @@ void tuh_cdc_rx_cb(uint8_t idx) {
   }
 }
 
+static void espb_netif_remove(void) {
+  if(!espb_netif_added) return;
+  asix_unmount_in_progress = true;
+  LOCK_TCPIP_CORE();
+  dhcp_release_and_stop(&espb_netif);
+  dhcp_cleanup(&espb_netif);             // netif_add() would otherwise leak it on the next plug
+  netif_set_link_down(&espb_netif);
+  netif_set_down(&espb_netif);
+  netif_remove(&espb_netif);
+  UNLOCK_TCPIP_CORE();
+  asix_unmount_in_progress = false;
+  espb_netif_added = false;
+}
+
 void tuh_cdc_mount_cb(uint8_t idx) {
   tuh_itf_info_t itf_info = { 0 };
   tuh_cdc_itf_get_info(idx, &itf_info);
   usb_debugf("CDC%d mounted: address = %u, itf_num = %u, using it as ESP32 WiFi bridge",
 	     idx, itf_info.daddr, itf_info.desc.bInterfaceNumber);
+
+  // replugged without a clean unmount: start over with a fresh interface
+  espb_netif_remove();
 
   if(!espb_txbuf) {
     espb_txbuf = xStreamBufferCreate(ESPB_TXBUF_SIZE, 1);
@@ -693,14 +710,7 @@ void tuh_cdc_umount_cb(uint8_t idx) {
   espb_at_pending = false;
 
   if(espb_netif_added) {
-    asix_unmount_in_progress = true;
-    LOCK_TCPIP_CORE();
-    netif_set_link_down(&espb_netif);
-    netif_set_down(&espb_netif);
-    netif_remove(&espb_netif);
-    UNLOCK_TCPIP_CORE();
-    asix_unmount_in_progress = false;
-    espb_netif_added = false;
+    espb_netif_remove();
     menu_notify(MENU_EVENT_NETWORK_DISCONNECTED);
   }
 }

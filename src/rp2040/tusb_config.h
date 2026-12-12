@@ -169,6 +169,12 @@
 // control, so the ESP32 firmware paces its output (CONFIG_LINK_TX_BYTES_PER_MS).
 #define CFG_TUH_CDC_TX_BUFSIZE 2048
 #define CFG_TUH_CDC_RX_BUFSIZE 2048
+// Transfers of many packets: PIO USB then sends/receives one packet in every
+// 1 ms frame by itself. With the default (one 64 byte packet per transfer)
+// every packet needs a round trip through tuh_task, which often misses the
+// next frame and roughly halves the throughput.
+#define CFG_TUH_CDC_TX_EPSIZE  1024
+#define CFG_TUH_CDC_RX_EPSIZE  1024
 #define CFG_TUH_CDC_LINE_CODING_ON_ENUM   { 3000000, CDC_LINE_CONDING_STOP_BITS_1, CDC_LINE_CODING_PARITY_NONE, 8 }
 #endif
 
