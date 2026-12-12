@@ -508,6 +508,9 @@ static bool espb_send(uint8_t type, const uint8_t *data, size_t len) {
 #define ESPB_XFER_SIZE 2048
 static uint8_t espb_daddr, espb_ep_out;    // 0: not known (yet), use tuh_cdc_write()
 static volatile bool espb_xfer_busy = false;
+// transfer statistics: count, sum of bytes, time on the bus (us), transfers
+// that found nothing more to send afterwards, largest stream buffer fill
+static uint32_t espb_xs_cnt, espb_xs_bytes, espb_xs_us, espb_xs_t0, espb_xs_maxfill;
 CFG_TUH_MEM_SECTION static struct {
   TUH_EPBUF_DEF(cfg, 256);
   TUH_EPBUF_DEF(tx, ESPB_XFER_SIZE);
@@ -516,6 +519,9 @@ CFG_TUH_MEM_SECTION static struct {
 static void espb_xfer_done(tuh_xfer_t *xfer) {
   if(xfer->result != XFER_RESULT_SUCCESS)
     usb_debugf("ESP32 WiFi: bulk out failed (%d)", xfer->result);
+  espb_xs_us += time_us_32() - espb_xs_t0;
+  espb_xs_cnt++;
+  espb_xs_bytes += xfer->actual_len;
   espb_xfer_busy = false;
 }
 
@@ -548,6 +554,8 @@ void mcu_hw_esp_bridge_poll(void) {
 
   if(espb_ep_out) {
     if(espb_xfer_busy) return;
+    size_t fill = xStreamBufferBytesAvailable(espb_txbuf);
+    if(fill > espb_xs_maxfill) espb_xs_maxfill = fill;
     size_t n = xStreamBufferReceive(espb_txbuf, espb_epbuf.tx, ESPB_XFER_SIZE, 0);
     if(!n) return;
     tuh_xfer_t xfer = {
@@ -556,6 +564,7 @@ void mcu_hw_esp_bridge_poll(void) {
       .complete_cb = espb_xfer_done, .user_data = 0
     };
     espb_xfer_busy = true;
+    espb_xs_t0 = time_us_32();
     if(tuh_edpt_xfer(&xfer)) espb_st_usb_bytes += n;
     else { espb_xfer_busy = false; espb_st_tx_drop++; }  // TCP retransmits
     return;
@@ -655,6 +664,17 @@ static void espb_handle_status(const uint8_t *d, size_t len) {
 		 (unsigned long)((uint64_t)(espb_st_usb_bytes - st_last_usb) * 1000 / (ms ? ms : 1)),
 		 (unsigned long)espb_st_tx_drop, (unsigned long)(espb_st_rx_frames - st_last_rx),
 		 (unsigned long)espb_st_rx_crc, (unsigned long)espb_st_rx_nopbuf);
+    if(espb_xs_cnt) {
+      // a 64 byte packet per 1 ms frame is the most PIO USB does: compare
+      // the time on the bus with bytes/64 ms
+      usb_debugf("ESP32 WiFi bulk out: %lu transfers, avg %lu bytes, %lu us each (full speed: %lu us), max buffered %lu",
+		 (unsigned long)espb_xs_cnt, (unsigned long)(espb_xs_bytes / espb_xs_cnt),
+		 (unsigned long)(espb_xs_us / espb_xs_cnt),
+		 (unsigned long)((espb_xs_bytes / espb_xs_cnt + 63) / 64 * 1000),
+		 (unsigned long)espb_xs_maxfill);
+      espb_xs_cnt = espb_xs_bytes = espb_xs_us = espb_xs_maxfill = 0;
+    } else if(!espb_ep_out)
+      usb_debugf("ESP32 WiFi: bulk out endpoint unknown, CDC writes in use");
     st_last_usb = espb_st_usb_bytes;
     st_last_rx = espb_st_rx_frames;
   }
