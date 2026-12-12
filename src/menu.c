@@ -786,6 +786,9 @@ static TimerHandle_t dialog_disappear_timer = NULL;
 static char network_ipaddr[16];
 static bool network_was_connected = false;
 static volatile bool network_ip_pending = false;  // got an IP before the menu was up
+static TickType_t network_ip_shown = 0;           // when the IP dialog was drawn
+static void menu_ip_pending_timer(TimerHandle_t t);
+static void menu_ip_reshow(void);
 
 static bool menu_dialog_is_open(void) {
   if(!dialog_disappear_timer) return false;  // no timer -> no dialog
@@ -1996,6 +1999,7 @@ static void menu_task(__attribute__((unused)) void *parms) {
       char message[32];
       snprintf(message, sizeof(message), "IP: %s", network_ipaddr);
       menu_draw_dialog_for("Network", message, pdMS_TO_TICKS(5000));
+      network_ip_shown = xTaskGetTickCount();
     } else if(cmd == MENU_EVENT_NETWORK_DISCONNECTED) {
       menu_draw_dialog_for("Network", "disconnected", pdMS_TO_TICKS(3000));
     } else
@@ -2010,11 +2014,13 @@ static void menu_task(__attribute__((unused)) void *parms) {
       else {
 	menu_debugf("/usb mounted");
 	menu_draw_dialog("USB", "A USB mass storage device has been detected!");
+	menu_ip_reshow();
       }
     } else if(cmd == MENU_EVENT_USB_UMOUNTED) {
       if (f_unmount("/usb") != FR_OK )	menu_debugf("/usb unmount failed");
       else	                        menu_debugf("/usb unmounted");
       menu_draw_dialog("USB", "A USB mass storage device has been removed!");
+      menu_ip_reshow();
     }
 
     else if((cmd & 0xffffff00) == MENU_EVENT_KEY_LATIN1)
@@ -2026,6 +2032,18 @@ static void menu_task(__attribute__((unused)) void *parms) {
 }
 
 TaskHandle_t menu_handle = NULL;
+
+// another dialog replaced the IP address shortly after it came up: show it
+// again once that dialog is gone (menu_draw_dialog() shows for 2 s)
+static void menu_ip_reshow(void) {
+  if(!network_ip_shown || !network_was_connected ||
+     xTaskGetTickCount() - network_ip_shown > pdMS_TO_TICKS(5000)) return;
+  network_ip_shown = 0;
+  network_ip_pending = true;
+  TimerHandle_t t = xTimerCreate("IP notify", pdMS_TO_TICKS(2200), pdFALSE,
+				 NULL, menu_ip_pending_timer);
+  if(t) xTimerStart(t, 0);
+}
 
 static void menu_ip_pending_timer(TimerHandle_t t) {
   // still connected? Then show the address now
