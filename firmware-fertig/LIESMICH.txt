@@ -11,6 +11,7 @@ Inhalt
 Beide Seiten arbeiten mit 3 Mbaud. Der Stick begrenzt sein Sendetempo
 auf 48 Byte/ms, damit der PIO-USB-Host des Companion mitkommt.
 Stick und Companion immer zusammen aktualisieren.
+Stand 12.12.2026 (2): nur die Companion-Firmware ist neu, der Stick bleibt.
 
 1. ESP32-Stick flashen (Windows)
 --------------------------------
@@ -37,4 +38,5 @@ Stick und Companion immer zusammen aktualisieren.
     PASS=DeinPasswort
 
   Der ESP32 kann nur 2,4 GHz. Die IP-Adresse erscheint kurz im OSD.
-  Durchsatz: etwa 40 KB/s (Grenze ist der PIO-USB-Host des Companion).
+  Durchsatz: bis etwa 60 KB/s (Grenze: der PIO-USB-Host des Companion
+  schickt ein 64-Byte-Paket pro Millisekunde).

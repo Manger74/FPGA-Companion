@@ -65,6 +65,21 @@ CFG_TUH_MEM_SECTION struct {
 
 TaskHandle_t pio_usb_task_handle = NULL;
 extern void usb_jtag_poll(void);
+
+// TinyUSB queued an event, e.g. a finished transfer from the PIO USB frame
+// interrupt: wake the USB task right away instead of at the next tick, so
+// the next transfer can still go out in the following 1 ms frame.
+void tuh_event_hook_cb(__attribute__((unused)) uint8_t rhport,
+		       __attribute__((unused)) uint32_t eventid, bool in_isr) {
+  TaskHandle_t t = pio_usb_task_handle;
+  if(!t || xTaskGetSchedulerState() == taskSCHEDULER_NOT_STARTED) return;
+  if(in_isr) {
+    BaseType_t woken = pdFALSE;
+    vTaskNotifyGiveFromISR(t, &woken);
+    portYIELD_FROM_ISR(woken);
+  } else
+    xTaskNotifyGive(t);
+}
 static void pio_usb_task(__attribute__((unused)) void *parms) {
 #ifdef ENABLE_USB_HID
   usb_hid_init();
@@ -98,7 +113,8 @@ static void pio_usb_task(__attribute__((unused)) void *parms) {
 #ifdef ENABLE_PS2_KBD
     ps2kbd_poll();          // PS/2 keyboard on the companion (GP10/GP11)
 #endif
-    vTaskDelay(pdMS_TO_TICKS(1));
+    // sleep until TinyUSB has something to do, at most 1 ms
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1));
   }
 }
 
@@ -703,8 +719,9 @@ void mcu_hw_upload_core(char *name) {
 
   // stop the USB task. This requires the sector read routine to
   // call the tuh_task while waiting
-  vTaskDelete(pio_usb_task_handle);
-  pio_usb_task_handle = NULL;
+  TaskHandle_t usb_task = pio_usb_task_handle;
+  pio_usb_task_handle = NULL;      // tuh_event_hook_cb() must not notify it anymore
+  vTaskDelete(usb_task);
 
   // TODO: Check why this locks up ...
   //  vTaskDelete(menu_handle);

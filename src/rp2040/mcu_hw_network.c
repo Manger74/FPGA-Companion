@@ -501,12 +501,65 @@ static bool espb_send(uint8_t type, const uint8_t *data, size_t len) {
   return ok;
 }
 
+// Bulk OUT endpoint of the stick, found in its configuration descriptor.
+// Data towards the stick then goes out in transfers of up to ESPB_XFER_SIZE
+// bytes instead of TinyUSB's CDC stream, which moves a single 64 byte packet
+// per transfer and needs a round trip through tuh_task for each of them.
+#define ESPB_XFER_SIZE 2048
+static uint8_t espb_daddr, espb_ep_out;    // 0: not known (yet), use tuh_cdc_write()
+static volatile bool espb_xfer_busy = false;
+CFG_TUH_MEM_SECTION static struct {
+  TUH_EPBUF_DEF(cfg, 256);
+  TUH_EPBUF_DEF(tx, ESPB_XFER_SIZE);
+} espb_epbuf;
+
+static void espb_xfer_done(tuh_xfer_t *xfer) {
+  if(xfer->result != XFER_RESULT_SUCCESS)
+    usb_debugf("ESP32 WiFi: bulk out failed (%d)", xfer->result);
+  espb_xfer_busy = false;
+}
+
+// the stick has one bulk OUT endpoint, in the CDC data interface
+static void espb_cfg_done(tuh_xfer_t *xfer) {
+  if(xfer->result != XFER_RESULT_SUCCESS || espb_cdc < 0) {
+    usb_debugf("ESP32 WiFi: no configuration descriptor, using CDC writes");
+    return;
+  }
+  const uint8_t *d = espb_epbuf.cfg, *end = d + xfer->actual_len;
+  while(d + 2 <= end && d[0] >= 2 && d + d[0] <= end) {
+    if(d[1] == TUSB_DESC_ENDPOINT && d[0] >= 7 &&
+       !(d[2] & TUSB_DIR_IN_MASK) && (d[3] & 3) == TUSB_XFER_BULK) {
+      espb_daddr = xfer->daddr;
+      espb_ep_out = d[2];
+      usb_debugf("ESP32 WiFi: bulk out endpoint %02x, %u byte transfers", espb_ep_out, ESPB_XFER_SIZE);
+      return;
+    }
+    d += d[0];
+  }
+  usb_debugf("ESP32 WiFi: no bulk out endpoint found, using CDC writes");
+}
+
 // called from the USB task loop: TinyUSB is only touched from there
 void mcu_hw_esp_bridge_poll(void) {
   static uint8_t chunk[256];
   static size_t chunk_len = 0, chunk_ofs = 0;
   int8_t idx = espb_cdc;
   if(idx < 0 || !espb_txbuf) { chunk_len = chunk_ofs = 0; return; }
+
+  if(espb_ep_out) {
+    if(espb_xfer_busy) return;
+    size_t n = xStreamBufferReceive(espb_txbuf, espb_epbuf.tx, ESPB_XFER_SIZE, 0);
+    if(!n) return;
+    tuh_xfer_t xfer = {
+      .daddr = espb_daddr, .ep_addr = espb_ep_out,
+      .buflen = n, .buffer = espb_epbuf.tx,
+      .complete_cb = espb_xfer_done, .user_data = 0
+    };
+    espb_xfer_busy = true;
+    if(tuh_edpt_xfer(&xfer)) espb_st_usb_bytes += n;
+    else { espb_xfer_busy = false; espb_st_tx_drop++; }  // TCP retransmits
+    return;
+  }
 
   bool wrote = false;
   for(;;) {
@@ -764,6 +817,13 @@ void tuh_cdc_mount_cb(uint8_t idx) {
   espb_link = 0xff;
   espb_creds_checked = false;
   espb_cdc = idx;
+  espb_ep_out = 0;
+  espb_xfer_busy = false;
+
+  // look up the bulk OUT endpoint for the faster multi packet transfers
+  if(!tuh_descriptor_get_configuration(itf_info.daddr, 0, espb_epbuf.cfg, sizeof(espb_epbuf.cfg),
+				       espb_cfg_done, 0))
+    usb_debugf("ESP32 WiFi: configuration request failed, using CDC writes");
 
   // the ESP sends its status every 2 seconds anyway, ask right away
   espb_send(PKT_GET_STATUS, NULL, 0);
@@ -772,6 +832,8 @@ void tuh_cdc_mount_cb(uint8_t idx) {
 void tuh_cdc_umount_cb(uint8_t idx) {
   usb_debugf("CDC%d unmounted, ESP32 WiFi bridge gone", idx);
   espb_cdc = -1;
+  espb_ep_out = 0;
+  espb_xfer_busy = false;
   espb_link = 0xff;
   espb_at_pending = false;
 

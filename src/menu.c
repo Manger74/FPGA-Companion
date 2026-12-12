@@ -785,6 +785,7 @@ static bool dialog_opened_osd = false;
 static TimerHandle_t dialog_disappear_timer = NULL;  
 static char network_ipaddr[16];
 static bool network_was_connected = false;
+static volatile bool network_ip_pending = false;  // got an IP before the menu was up
 
 static bool menu_dialog_is_open(void) {
   if(!dialog_disappear_timer) return false;  // no timer -> no dialog
@@ -2026,6 +2027,14 @@ static void menu_task(__attribute__((unused)) void *parms) {
 
 TaskHandle_t menu_handle = NULL;
 
+static void menu_ip_pending_timer(TimerHandle_t t) {
+  // still connected? Then show the address now
+  if(network_ip_pending && network_was_connected)
+    menu_notify(MENU_EVENT_NETWORK_GOT_IP);
+  network_ip_pending = false;
+  xTimerDelete(t, 0);
+}
+
 void menu_init(void) {
   menu_debugf("Initializing");
 
@@ -2073,6 +2082,15 @@ void menu_init(void) {
     menu_debugf("triggering delayed USB init");
     menu_notify(MENU_EVENT_USB_MOUNTED);
   }
+
+  // The network may have got its address before the menu existed (e.g. the
+  // ESP32 WiFi stick, which is connected already). Show it once the core had
+  // some time to start, so its init/ready actions don't hide the dialog.
+  if(network_ip_pending) {
+    TimerHandle_t t = xTimerCreate("IP notify", pdMS_TO_TICKS(3000), pdFALSE,
+				   NULL, menu_ip_pending_timer);
+    if(t) xTimerStart(t, 0);
+  }
 }
 
 // queue an event for the menu task
@@ -2086,6 +2104,11 @@ void menu_notify(unsigned long msg) {
 void menu_notify_ip(const char *ipaddr) {
   snprintf(network_ipaddr, sizeof(network_ipaddr), "%s", ipaddr);
   network_was_connected = true;
+  if(!menu_queue) {
+    menu_debugf("IP %s before the menu is up, showing it later", network_ipaddr);
+    network_ip_pending = true;
+    return;
+  }
   menu_notify(MENU_EVENT_NETWORK_GOT_IP);
 }
 
