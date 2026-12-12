@@ -508,6 +508,9 @@ static bool espb_send(uint8_t type, const uint8_t *data, size_t len) {
 #define ESPB_XFER_SIZE 2048
 static uint8_t espb_daddr, espb_ep_out;    // 0: not known (yet), use tuh_cdc_write()
 static volatile bool espb_xfer_busy = false;
+// counters of a PIO USB patched for diagnosis, absent in normal builds
+extern volatile uint32_t pio_usb_dbg_out_ack __attribute__((weak)), pio_usb_dbg_out_nak __attribute__((weak)),
+  pio_usb_dbg_out_err __attribute__((weak)), pio_usb_dbg_frames __attribute__((weak));
 // transfer statistics: count, sum of bytes, time on the bus (us), transfers
 // that found nothing more to send afterwards, largest stream buffer fill
 static uint32_t espb_xs_cnt, espb_xs_bytes, espb_xs_us, espb_xs_t0, espb_xs_maxfill;
@@ -673,6 +676,14 @@ static void espb_handle_status(const uint8_t *d, size_t len) {
 		 (unsigned long)((espb_xs_bytes / espb_xs_cnt + 63) / 64 * 1000),
 		 (unsigned long)espb_xs_maxfill);
       espb_xs_cnt = espb_xs_bytes = espb_xs_us = espb_xs_maxfill = 0;
+      // only in a diagnostic build with counters added to PIO USB
+      if(&pio_usb_dbg_frames) {
+	static uint32_t f0, a0, n0, e0;
+	usb_debugf("PIO USB OUT: %lu frames, %lu ACK, %lu NAK, %lu errors",
+		   (unsigned long)(pio_usb_dbg_frames - f0), (unsigned long)(pio_usb_dbg_out_ack - a0),
+		   (unsigned long)(pio_usb_dbg_out_nak - n0), (unsigned long)(pio_usb_dbg_out_err - e0));
+	f0 = pio_usb_dbg_frames; a0 = pio_usb_dbg_out_ack; n0 = pio_usb_dbg_out_nak; e0 = pio_usb_dbg_out_err;
+      }
     } else if(!espb_ep_out)
       usb_debugf("ESP32 WiFi: bulk out endpoint unknown, CDC writes in use");
     st_last_usb = espb_st_usb_bytes;
