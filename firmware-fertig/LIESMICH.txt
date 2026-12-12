@@ -8,8 +8,9 @@ Inhalt
   partition-table.bin                 ESP32-Stick: Partitionstabelle -> Adresse 0x8000
   esp32_wifi_tap.bin                  ESP32-Stick: WLAN-Bridge       -> Adresse 0x10000
 
-Beide Seiten arbeiten mit 460800 Baud. Stick und Companion muessen
-immer zusammen aktualisiert werden.
+Beide Seiten arbeiten mit 3 Mbaud. Der Stick begrenzt sein Sendetempo
+auf 48 Byte/ms, damit der PIO-USB-Host des Companion mitkommt.
+Stick und Companion immer zusammen aktualisieren.
 
 1. ESP32-Stick flashen (Windows)
 --------------------------------

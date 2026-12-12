@@ -2,11 +2,33 @@ menu "esp32-wifi-tap"
 
 config LINK_BAUDRATE
     int "UART baud rate to the host"
-    default 460800
+    default 3000000
     help
-        Must match the -b option of esp-tap. The CH343P handles up to 6 Mbaud,
-        the ESP32 UART up to 5 Mbaud. The default 460800 stays below the
-        ~64 KB/s the Companion's PIO USB host can move; on a PC 3000000 works.
+        Must match the Companion (CFG_TUH_CDC_LINE_CODING_ON_ENUM) or the -b
+        option of esp-tap. The CH343P handles up to 6 Mbaud, the ESP32 UART up
+        to 5 Mbaud.
+
+config LINK_TX_BYTES_PER_MS
+    int "Max bytes per millisecond towards the host (0 = unlimited)"
+    default 48
+    help
+        There is no flow control between the ESP32 and the USB UART. The
+        Companion's PIO USB host collects only one 64 byte packet per ms,
+        so sending faster overruns the USB UART and loses frames.
+        48 gives about 48 KB/s. Set 0 for a PC with a real USB host.
+
+config LINK_DROP_MULTICAST
+    bool "Do not forward multicast frames to the host"
+    default y
+    help
+        Broadcast (ARP, DHCP) is always forwarded. The Companion needs no
+        multicast, and multicast floods would fill the slow link.
+
+config LINK_DROP_IPV6
+    bool "Do not forward IPv6 frames to the host"
+    default y
+    help
+        The Companion's lwIP has no IPv6. Disable for esp-tap on a PC.
 
 config LINK_WIFI_SSID
     string "Default WiFi SSID"

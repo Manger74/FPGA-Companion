@@ -166,10 +166,10 @@
 // ESP32 WiFi bridge (src/esp32_wifi_bridge): SLIP framed Ethernet frames.
 // The baud rate must match CONFIG_LINK_BAUDRATE of the ESP32 firmware.
 // PIO USB moves one 64 byte packet per ms (~64 KB/s) and there is no flow
-// control, so the UART must stay below that or the USB UART overruns.
+// control, so the ESP32 firmware paces its output (CONFIG_LINK_TX_BYTES_PER_MS).
 #define CFG_TUH_CDC_TX_BUFSIZE 2048
 #define CFG_TUH_CDC_RX_BUFSIZE 2048
-#define CFG_TUH_CDC_LINE_CODING_ON_ENUM   { 460800, CDC_LINE_CONDING_STOP_BITS_1, CDC_LINE_CODING_PARITY_NONE, 8 }
+#define CFG_TUH_CDC_LINE_CODING_ON_ENUM   { 3000000, CDC_LINE_CONDING_STOP_BITS_1, CDC_LINE_CODING_PARITY_NONE, 8 }
 #endif
 
 #endif

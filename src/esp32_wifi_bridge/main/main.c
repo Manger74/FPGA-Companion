@@ -24,6 +24,10 @@
 #include "driver/uart.h"
 #include "proto.h"
 
+#if CONFIG_LINK_TX_BYTES_PER_MS > 0 && CONFIG_FREERTOS_HZ != 1000
+#error "TX pacing needs CONFIG_FREERTOS_HZ=1000"
+#endif
+
 #define LINK_UART      UART_NUM_0
 #define UART_RX_BUF    (16 * 1024)
 #define UART_TX_BUF    (16 * 1024)
@@ -114,7 +118,23 @@ static void uart_tx_task(void *arg)
         }
         enc[n++] = SLIP_END;
         free(p);
+#if CONFIG_LINK_TX_BYTES_PER_MS > 0
+        /* No flow control towards the USB UART: if we send faster than the
+         * USB host collects (Companion PIO USB: one 64 byte packet per ms),
+         * the USB UART's buffer overruns and frames get lost. So hand the
+         * UART at most LINK_TX_BYTES_PER_MS bytes per millisecond. */
+        static TickType_t last;
+        for (size_t off = 0; off < n; off += CONFIG_LINK_TX_BYTES_PER_MS) {
+            size_t c = n - off;
+            if (c > CONFIG_LINK_TX_BYTES_PER_MS) c = CONFIG_LINK_TX_BYTES_PER_MS;
+            TickType_t now = xTaskGetTickCount();
+            if ((TickType_t)(now - last) > 1) last = now - 1;   /* was idle: no catch-up burst */
+            vTaskDelayUntil(&last, 1);
+            uart_write_bytes(LINK_UART, enc + off, c);
+        }
+#else
         uart_write_bytes(LINK_UART, enc, n);
+#endif
     }
 }
 
@@ -123,7 +143,18 @@ static void uart_tx_task(void *arg)
 /* Called from the WiFi task for each received data frame: copy and return quickly. */
 static esp_err_t wifi_rx_cb(void *buffer, uint16_t len, void *eb)
 {
-    if (len >= 14 && len <= ETH_MAX_FRAME) {
+    const uint8_t *f = buffer;
+    bool drop = len < 14 || len > ETH_MAX_FRAME;
+#if CONFIG_LINK_DROP_MULTICAST
+    /* multicast (not broadcast): the Companion uses neither IGMP nor mDNS,
+     * and multicast floods (e.g. IPTV) would fill the slow serial link */
+    static const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    if (!drop && (f[0] & 1) && memcmp(f, bcast, 6) != 0) drop = true;
+#endif
+#if CONFIG_LINK_DROP_IPV6
+    if (!drop && f[12] == 0x86 && f[13] == 0xdd) drop = true;
+#endif
+    if (!drop) {
         queue_to_host(PKT_ETH, buffer, len, NULL, 0);
     }
     esp_wifi_internal_free_rx_buffer(eb);
@@ -284,7 +315,7 @@ void app_main(void)
                                  UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
 
     s_out_q = xQueueCreate(TXQ_LEN, sizeof(out_pkt_t *));
-    xTaskCreatePinnedToCore(uart_tx_task, "uart_tx", 3072, NULL, 12, NULL, 1);
+    xTaskCreatePinnedToCore(uart_tx_task, "uart_tx", 3072, NULL, 11, NULL, 1);
     xTaskCreatePinnedToCore(uart_rx_task, "uart_rx", 4096, NULL, 12, NULL, 1);
 
     ESP_ERROR_CHECK(esp_event_loop_create_default());
