@@ -47,6 +47,10 @@ static volatile bool s_have_creds;
 
 /* ---------- host-bound packets ---------- */
 
+/* link statistics, reported to the host as log text every 5 s while traffic flows */
+static volatile uint32_t st_from_host, st_from_host_bytes, st_crc_err, st_overflow, st_wifi_tx_err;
+static volatile uint32_t st_to_host, st_to_host_drop;
+
 static bool queue_to_host(uint8_t type, const void *a, size_t alen, const void *b, size_t blen)
 {
     out_pkt_t *p = malloc(sizeof(out_pkt_t) + alen + blen);
@@ -59,6 +63,7 @@ static bool queue_to_host(uint8_t type, const void *a, size_t alen, const void *
     if (blen) memcpy(p->data + alen, b, blen);
     if (xQueueSend(s_out_q, &p, 0) != pdTRUE) {
         free(p);                       /* host link saturated: drop, TCP will retransmit */
+        if (type == PKT_ETH) st_to_host_drop++;
         return false;
     }
     return true;
@@ -154,8 +159,8 @@ static esp_err_t wifi_rx_cb(void *buffer, uint16_t len, void *eb)
 #if CONFIG_LINK_DROP_IPV6
     if (!drop && f[12] == 0x86 && f[13] == 0xdd) drop = true;
 #endif
-    if (!drop) {
-        queue_to_host(PKT_ETH, buffer, len, NULL, 0);
+    if (!drop && queue_to_host(PKT_ETH, buffer, len, NULL, 0)) {
+        st_to_host++;
     }
     esp_wifi_internal_free_rx_buffer(eb);
     return ESP_OK;
@@ -220,7 +225,7 @@ static void handle_host_packet(uint8_t *pkt, size_t n)
     if (n < 5) return;
     uint32_t want = pkt[n - 4] | pkt[n - 3] << 8 | pkt[n - 2] << 16 | (uint32_t)pkt[n - 1] << 24;
     n -= 4;
-    if (crc32_update(0, pkt, n) != want) return;
+    if (crc32_update(0, pkt, n) != want) { st_crc_err++; return; }
 
     uint8_t type = pkt[0];
     uint8_t *data = pkt + 1;
@@ -230,7 +235,10 @@ static void handle_host_packet(uint8_t *pkt, size_t n)
     case PKT_ETH:
         if (s_link != LINK_UP || len < 14) return;
         memcpy(data + 6, s_mac, 6);    /* force our own source MAC */
-        esp_wifi_internal_tx(WIFI_IF_STA, data, len);  /* ESP_ERR_NO_MEM -> dropped */
+        st_from_host++;
+        st_from_host_bytes += len;
+        if (esp_wifi_internal_tx(WIFI_IF_STA, data, len) != ESP_OK)  /* ESP_ERR_NO_MEM -> dropped */
+            st_wifi_tx_err++;
         break;
     case PKT_GET_STATUS:
         send_status();
@@ -284,16 +292,30 @@ static void uart_rx_task(void *arg)
                 esc = true;
                 continue;
             }
-            if (n < sizeof(pkt)) pkt[n++] = c; else overflow = true;
+            if (n < sizeof(pkt)) pkt[n++] = c; else { if (!overflow) st_overflow++; overflow = true; }
         }
     }
 }
 
 static void status_task(void *arg)
 {
+    int n = 0;
+    uint32_t last_in = 0, last_out = 0;
     for (;;) {                         /* periodic status lets a freshly started host learn the MAC */
-        vTaskDelay(pdMS_TO_TICKS(2000));
-        send_status();
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        if (++n % 2 == 0) send_status();
+        if (n % 5 == 0 && (st_from_host != last_in || st_to_host != last_out)) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "stats 5s: from host %lu frames %lu bytes, crc err %lu, overflow %lu, "
+                     "wifi tx err %lu | to host %lu frames, dropped %lu",
+                     (unsigned long)(st_from_host - last_in), (unsigned long)st_from_host_bytes,
+                     (unsigned long)st_crc_err, (unsigned long)st_overflow, (unsigned long)st_wifi_tx_err,
+                     (unsigned long)(st_to_host - last_out), (unsigned long)st_to_host_drop);
+            st_from_host_bytes = 0;
+            last_in = st_from_host;
+            last_out = st_to_host;
+            host_log(msg);
+        }
     }
 }
 

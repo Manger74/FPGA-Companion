@@ -464,7 +464,9 @@ static bool espb_netif_added = false;
 static uint8_t espb_link = 0xff;           // last LINK_* reported by the ESP
 static bool espb_creds_checked = false;    // config.ini credentials compared
 static bool espb_at_pending = false;       // an atssid is waiting for the result
-static StreamBufferHandle_t espb_txbuf;    // SLIP encoded bytes towards the ESP
+static StreamBufferHandle_t espb_txbuf;
+// statistics, logged every 5 s while traffic flows
+static volatile uint32_t espb_st_tx_drop, espb_st_usb_bytes, espb_st_rx_frames, espb_st_rx_crc, espb_st_rx_nopbuf;    // SLIP encoded bytes towards the ESP
 static SemaphoreHandle_t espb_txlock;
 
 // SLIP encode one packet into the tx stream buffer. Callable from any task
@@ -493,6 +495,7 @@ static bool espb_send(uint8_t type, const uint8_t *data, size_t len) {
   enc[n++] = SLIP_END;
 
   bool ok = xStreamBufferSpacesAvailable(espb_txbuf) >= n;
+  if(!ok) espb_st_tx_drop++;
   if(ok) xStreamBufferSend(espb_txbuf, enc, n, 0);
   xSemaphoreGive(espb_txlock);
   return ok;
@@ -515,6 +518,7 @@ void mcu_hw_esp_bridge_poll(void) {
     uint32_t w = tuh_cdc_write(idx, chunk + chunk_ofs, chunk_len - chunk_ofs);
     if(!w) break;                          // cdc fifo full, continue next poll
     chunk_ofs += w;
+    espb_st_usb_bytes += w;
     wrote = true;
   }
   if(wrote) tuh_cdc_write_flush(idx);
@@ -587,12 +591,30 @@ static void espb_handle_status(const uint8_t *d, size_t len) {
   int ssid_len = (int)(len - sizeof(st));
   const char *ssid = (const char *)d + sizeof(st);
 
+  // log link statistics every 5 s (status arrives every 2 s)
+  static TickType_t st_t;
+  static uint32_t st_last_usb, st_last_rx;
+  if(xTaskGetTickCount() - st_t >= pdMS_TO_TICKS(5000)) {
+    uint32_t ms = (xTaskGetTickCount() - st_t) * portTICK_PERIOD_MS;
+    st_t = xTaskGetTickCount();
+    if(espb_st_usb_bytes != st_last_usb || espb_st_rx_frames != st_last_rx)
+      usb_debugf("ESP32 WiFi stats: to USB %lu bytes/s, tx dropped %lu | from USB %lu frames, crc err %lu, no pbuf %lu",
+		 (unsigned long)((uint64_t)(espb_st_usb_bytes - st_last_usb) * 1000 / (ms ? ms : 1)),
+		 (unsigned long)espb_st_tx_drop, (unsigned long)(espb_st_rx_frames - st_last_rx),
+		 (unsigned long)espb_st_rx_crc, (unsigned long)espb_st_rx_nopbuf);
+    st_last_usb = espb_st_usb_bytes;
+    st_last_rx = espb_st_rx_frames;
+  }
+
   // first status: the ESP tells us the MAC we have to use
   if(!espb_netif_added) {
     if(!(network_status & NETWORK_STATUS_TCPIP_INIT)) {
       usb_debugf("ESP32 WiFi: TCP stack not initialized yet");
       return;
     }
+    // config.ini decides DHCP or static setup, and the OSD can only show the
+    // IP address once the core is up: wait for it (status repeats every 2 s)
+    if(!inifile_config_is_read()) return;
     usb_debugf("ESP32 WiFi: MAC %02x:%02x:%02x:%02x:%02x:%02x",
 	       st.mac[0], st.mac[1], st.mac[2], st.mac[3], st.mac[4], st.mac[5]);
     LOCK_TCPIP_CORE();
@@ -653,14 +675,16 @@ static void espb_handle_packet(uint8_t *pkt, size_t n) {
   if(n < 5) return;
   uint32_t want = pkt[n-4] | pkt[n-3] << 8 | pkt[n-2] << 16 | (uint32_t)pkt[n-1] << 24;
   n -= 4;
-  if(crc32_update(0, pkt, n) != want) return;   // e.g. ROM boot messages
+  if(crc32_update(0, pkt, n) != want) { espb_st_rx_crc++; return; }  // e.g. ROM boot messages
 
   uint8_t *d = pkt + 1;
   size_t len = n - 1;
   switch(pkt[0]) {
   case PKT_ETH:
     if(espb_netif_added && espb_link == LINK_UP && len >= 14) {
+      espb_st_rx_frames++;
       struct pbuf *p = pbuf_alloc(PBUF_RAW, len, PBUF_POOL);
+      if(!p) espb_st_rx_nopbuf++;
       if(p) {
 	pbuf_take(p, d, len);
 	if(espb_netif.input(p, &espb_netif) != ERR_OK)
