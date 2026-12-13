@@ -8,6 +8,10 @@
 #  cmake -DBOARD=PICO2 ..
 #
 # You might need to delete CMakeCache.txt when changing the BOARD
+#
+# Optional, community maintained, OFF by default:
+#  -DPS2_KBD=ON  PS/2 keyboard directly on the Pico (CLK GP10, DATA GP11),
+#                BOARD=PICO and BOARD=PICO2 only
 
 cmake_minimum_required(VERSION 3.13)
 
@@ -180,6 +184,16 @@ endif()
 
 # network card of the NanoMig core (SPI target 5), see ../nanoport.c
 target_compile_definitions(${PROJECT} PRIVATE ENABLE_NANOPORT)
+
+option(PS2_KBD "PS/2 keyboard directly on the Pico (GP10/GP11)" OFF)
+if(PS2_KBD)
+   if(NOT (${BOARD} STREQUAL PICO OR ${BOARD} STREQUAL PICO2))
+      message(FATAL_ERROR "PS2_KBD is only supported for BOARD=PICO and BOARD=PICO2")
+   endif()
+   message("      PS/2 keyboard enabled")
+   add_compile_definitions(ENABLE_PS2_KBD)
+   target_sources(${PROJECT} PRIVATE ps2kbd.c)
+endif()
 
 target_include_directories(${PROJECT} PRIVATE
       ${CMAKE_CURRENT_LIST_DIR}
