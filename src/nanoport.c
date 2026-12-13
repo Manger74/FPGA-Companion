@@ -36,7 +36,16 @@
 #include "lwip/netif.h"
 #include "lwip/pbuf.h"
 #include "lwip/opt.h"           // TCPIP_THREAD_PRIO
-#include "pico/cyw43_arch.h"   // cyw43_arch_lwip_begin/end, also used for usb ethernet
+#include "lwip/tcpip.h"         // LOCK_TCPIP_CORE / UNLOCK_TCPIP_CORE
+
+// The tcpip core lock. On the Pico W this is the same async context lock that
+// cyw43_arch_lwip_begin() takes. cyw43_arch_lwip_begin() itself must not be
+// used here: it locks the context of the cyw43 driver, which is NULL on boards
+// without a cyw43 chip (e.g. Dev25K with the esp_wifi stick or an ASIX
+// adapter). The NULL dereference crashed the Companion as soon as the bridge
+// attached to the interface, i.e. at link up.
+#define np_lwip_begin()  LOCK_TCPIP_CORE()
+#define np_lwip_end()    UNLOCK_TCPIP_CORE()
 
 #include "nanoport.h"
 #include "mcu_hw.h"
@@ -228,13 +237,13 @@ static void np_send(uint8_t *f, int len) {
 	      (int)((ip >> 16) & 0xff), (int)(ip >> 24));
   }
 
-  cyw43_arch_lwip_begin();
+  np_lwip_begin();
 
   // to the Companion itself
   if(!memcmp(f, np_hmac, 6)) {
     np_stats.loop++;
     np_loopback(f, len);
-    cyw43_arch_lwip_end();
+    np_lwip_end();
     return;
   }
   if(f[0] & 1) np_loopback(f, len);
@@ -257,7 +266,7 @@ static void np_send(uint8_t *f, int len) {
     np_orig_linkoutput(np_netif, p);
     pbuf_free(p);
   }
-  cyw43_arch_lwip_end();
+  np_lwip_end();
 }
 
 /* ------------------------------------------------------------------ SPI */
@@ -309,10 +318,10 @@ static void np_rx_put(const uint8_t *buf, int len) {
 
 static void np_unhook(void) {
   if(!np_netif) return;
-  cyw43_arch_lwip_begin();
+  np_lwip_begin();
   np_netif->input = np_orig_input;
   np_netif->linkoutput = np_orig_linkoutput;
-  cyw43_arch_lwip_end();
+  np_lwip_end();
   np_netif = NULL;
 }
 
@@ -339,7 +348,7 @@ static bool np_hook(void) {
 
   if(!up || np_netif) return false;
 
-  cyw43_arch_lwip_begin();
+  np_lwip_begin();
   np_orig_input = n->input;
   np_orig_linkoutput = n->linkoutput;
   memcpy(np_hmac, n->hwaddr, 6);
@@ -348,7 +357,7 @@ static bool np_hook(void) {
   n->input = np_netif_input;
   n->linkoutput = np_netif_linkoutput;
   np_netif = n;
-  cyw43_arch_lwip_end();
+  np_lwip_end();
 
   np_debugf("attached to %c%c", n->name[0], n->name[1]);
   return true;
