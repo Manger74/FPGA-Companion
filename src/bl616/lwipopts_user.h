@@ -37,6 +37,8 @@
 #define SNTP_SERVER_DNS               1
 #define SNTP_GET_SERVERS_FROM_DHCP    1
 #define SNTP_SET_SYSTEM_TIME           sntp_set_system_time
+#include <stdint.h>
+void sntp_set_system_time(uint32_t sec);
 #define MEMP_NUM_SYS_TIMEOUT          (LWIP_NUM_SYS_TIMEOUT_INTERNAL + 2)
 #define SNTP_DEBUG LWIP_DBG_ON
 
@@ -102,6 +104,9 @@
 
 #ifdef LWIP_HEAP_SIZE
 #define MEM_SIZE LWIP_HEAP_SIZE
+#elif !defined(CONFIG_WIFI6)
+/* Without WIFI6 the WRAM region is 64 KB and lwIP heap + pools must fit in it */
+#define MEM_SIZE (32 * 1024)
 #else
 #if MEM_MIN > 8192
 #define MEM_SIZE MEM_MIN
@@ -110,7 +115,9 @@
 #endif
 #endif
 
+#ifdef CONFIG_WIFI6
 #define LWIP_HOOK_FILENAME        "lwiphooks.h"
+#endif
 
 #define LWIP_RAW                  1
 #define LWIP_MULTICAST_TX_OPTIONS 1
@@ -131,8 +138,6 @@
 #define SO_REUSE                  1
 #define LWIP_TCP_KEEPALIVE        1
 
-extern int *__errno(void);
-#define errno                         (*__errno())
 #define LWIP_NETIF_API                1
 #define LWIP_NETIF_HOSTNAME           1
 #define LWIP_NETIF_STATUS_CALLBACK    1

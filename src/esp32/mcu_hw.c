@@ -27,7 +27,7 @@
 #define USB_ERROR_CHECK(a) (a)
 
 // return info/version strings
-char *mcu_get_info(int index) {
+const char *mcu_get_info(int index) {
   static const char *board_name = "ESP32 S2/S3";
   static const char *sdk_version = "Unspecified SDK";
   static char gcc_version[32];
@@ -445,6 +445,9 @@ void mcu_hw_spi_init(void) {
   gpio_isr_handler_add(PIN_NUM_IRQ, irq_handler, NULL);
   gpio_set_intr_type(PIN_NUM_IRQ, GPIO_INTR_LOW_LEVEL);
 }
+
+// keyboard lights are not driven on this platform yet
+void mcu_hw_kbd_leds(__attribute__((unused)) uint8_t leds) { }
 
 void mcu_hw_irq_ack(void) {
   // re-enable the interrupt since it was now serviced outside the irq handler
