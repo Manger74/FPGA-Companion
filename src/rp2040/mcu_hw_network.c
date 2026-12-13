@@ -387,7 +387,17 @@ void mcu_hw_asix_start(void) {
 
 // ---- local setup ----
 #define ESP_CMD_ARGS_MAX       (1 + 1 + 32 + 1 + 64)   // CONNECT: flags, ssid, pass
-#define ESP_TX_STREAM_SIZE     4096   // SLIP encoded frames waiting for the USB task
+// SLIP encoded frames waiting for the USB task. 4k only held two full size
+// frames: a TCP upload (e.g. from the Amiga via nanoport) lost most of its
+// burst and stalled. The RP2350 keeps a larger one outside the FreeRTOS heap.
+#if PICO_RP2350
+#define ESP_TX_STREAM_SIZE     16384
+#define ESP_TX_STREAM_STATIC
+#else
+#define ESP_TX_STREAM_SIZE     4096
+#endif
+// lwIP output waits this long for room before it drops a frame
+#define ESP_TX_WAIT_MS         20
 #define ESP_EVT_QUEUE_LEN      8
 
 // requests to the esp_wifi task, besides the ESP_EVT_* events of the ESP32
@@ -542,9 +552,12 @@ static err_t esp_netif_output(struct netif *netif, struct pbuf *p) {
   if(!netif_is_link_up(netif))
     return ERR_OK;
 
-  // never block lwip: drop the frame if the link is congested, like any
-  // NIC does. TCP will resend it
-  esp_send(ESP_FT_ETH, NULL, 0, p, 0);
+  // Wait a little for room: the USB task drains the stream at the UART rate
+  // without the core lock, so this only throttles the sender (lwIP or the
+  // nanoport bridge) to the link speed. Dropping at once made every TCP
+  // upload burst lose frames. Only if the link stays congested the frame
+  // is dropped, like on any NIC, and TCP resends it.
+  esp_send(ESP_FT_ETH, NULL, 0, p, pdMS_TO_TICKS(ESP_TX_WAIT_MS));
   return ERR_OK;
 }
 
@@ -1094,7 +1107,13 @@ static bool esp_init(void) {
   if(esp.evt_queue) return true;
 
   esp.rx_buf    = pvPortMalloc(ESP_FRAME_MAX);
+#ifdef ESP_TX_STREAM_STATIC
+  static uint8_t tx_stream_mem[ESP_TX_STREAM_SIZE + 1];
+  static StaticStreamBuffer_t tx_stream_cb;
+  esp.tx_stream = xStreamBufferCreateStatic(ESP_TX_STREAM_SIZE, 1, tx_stream_mem, &tx_stream_cb);
+#else
   esp.tx_stream = xStreamBufferCreate(ESP_TX_STREAM_SIZE, 1);
+#endif
   esp.tx_mutex  = xSemaphoreCreateMutex();
   esp.cmd_mutex = xSemaphoreCreateMutex();
   esp.rsp_sem   = xSemaphoreCreateBinary();
