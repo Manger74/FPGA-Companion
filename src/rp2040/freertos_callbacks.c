@@ -80,3 +80,13 @@ void vApplicationGetTimerTaskMemory(StaticTask_t **ppxTimerTaskTCBBuffer,
     configTIMER_TASK_STACK_DEPTH is specified in words, not bytes. */
     *pulTimerTaskStackSize = configTIMER_TASK_STACK_DEPTH;
 }
+
+#include "pico/platform.h"
+
+/* configCHECK_FOR_STACK_OVERFLOW is set: a task that overflowed its stack
+would otherwise corrupt memory silently and the Companion just hangs. Say
+which task it was on the debug UART instead. */
+void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName) {
+    (void) xTask;
+    panic("FreeRTOS: stack overflow in task '%s'", pcTaskName);
+}
