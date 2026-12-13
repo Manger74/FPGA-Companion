@@ -122,7 +122,13 @@ static int np_dhcp_offset(const uint8_t *f, int len, uint16_t port) {
 /* ------------------------------------------------------------------ to the Amiga */
 
 static void np_queue(struct pbuf *p, int len, bool rewrite) {
-  xSemaphoreTake(np_rxq_lock, portMAX_DELAY);
+  // Called from the network stack with the core lock held. Never block it
+  // for long: the other producer only holds the lock for one frame copy, if
+  // it doesn't come free in time the frame is dropped.
+  if(xSemaphoreTake(np_rxq_lock, pdMS_TO_TICKS(5)) != pdTRUE) {
+    np_stats.rx_drop++;
+    return;
+  }
   if(np_rxq_wr - np_rxq_rd >= NP_RXQ) {
     np_stats.rx_drop++;
     xSemaphoreGive(np_rxq_lock);
@@ -333,6 +339,16 @@ static bool np_hook(void) {
     np_unhook();
     return true;
   }
+
+  // The interface was removed and added again in between (e.g. the esp_wifi
+  // adapter is re-attached, it uses the same static netif). netif_add() has
+  // reset input and linkoutput, so the hook is gone: install it again.
+  if(up && np_netif == n &&
+     (n->input != np_netif_input || n->linkoutput != np_netif_linkoutput)) {
+    np_debugf("hook of %c%c lost, attaching again", n->name[0], n->name[1]);
+    np_netif = NULL;
+  }
+
   if(!up || np_netif) return false;
 
   cyw43_arch_lwip_begin();

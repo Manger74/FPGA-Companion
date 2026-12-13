@@ -564,6 +564,16 @@ static err_t esp_netif_init(struct netif *netif) {
 
 /* ----------------------------- USB task -------------------------------- */
 
+// Runs in the tcpip thread with the core lock held. The netif may have been
+// removed since the frame was queued: esp_detach() clears esp.registered
+// before it takes the lock to remove it.
+static void esp_rx_input(void *ctx) {
+  struct pbuf *pb = ctx;
+  // netif.input may be hooked by the nanoport bridge (np_netif_input)
+  if(!esp.registered || esp.netif.input(pb, &esp.netif) != ERR_OK)
+    pbuf_free(pb);
+}
+
 static void esp_rx_frame(const uint8_t *f, uint16_t len) {
   uint16_t crc = 0xffff;
   for(int i=0;i<len-2;i++) crc = esp_crc16(crc, f[i]);
@@ -580,8 +590,14 @@ static void esp_rx_frame(const uint8_t *f, uint16_t len) {
       struct pbuf *pb = pbuf_alloc(PBUF_RAW, plen, PBUF_POOL);
       if(pb) {
         pbuf_take(pb, p, plen);
-        // netif.input is tcpip_input(), which is safe from any task
-        if(esp.netif.input(pb, &esp.netif) != ERR_OK)
+        // Don't process the frame here: LWIP_TCPIP_CORE_LOCKING_INPUT would
+        // run all of lwIP (and the nanoport bridge hooked into netif.input)
+        // inside the USB task, the task with the highest priority. Whenever
+        // it then waits for the core lock or the nanoport queue, keyboard,
+        // mouse and the ESP32 link stop as well. The tcpip thread handles
+        // the frame like the cyw43 frames, below the nanoport task. If its
+        // queue is full, the frame is dropped like on any congested NIC.
+        if(tcpip_try_callback(esp_rx_input, pb) != ERR_OK)
           pbuf_free(pb);
       }
     }
