@@ -436,6 +436,13 @@ static void np_task(__attribute__((unused)) void *parms) {
   }
 }
 
+void nanoport_print_stats(void) {
+  np_debugf("stats: online %d tx %lu rx %lu rx_drop %lu loop %lu rxq %lu",
+	    np_online ? 1 : 0, (unsigned long)np_stats.tx, (unsigned long)np_stats.rx,
+	    (unsigned long)np_stats.rx_drop, (unsigned long)np_stats.loop,
+	    (unsigned long)(np_rxq_wr - np_rxq_rd));
+}
+
 void nanoport_handle_event(void) {
   if(np_task_handle) xTaskNotifyGive(np_task_handle);
 }

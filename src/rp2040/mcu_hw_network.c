@@ -28,6 +28,9 @@ extern CFG_TUH_MEM_SECTION struct {
 #include "../mcu_hw.h"
 #include "../at_wifi.h"
 #include "asix_host.h"
+#ifdef ENABLE_NANOPORT
+#include "../nanoport.h"
+#endif
 #include "../menu.h"
 #include "../inifile.h"
 #include "../sysctrl.h"
@@ -368,6 +371,7 @@ void mcu_hw_asix_start(void) {
 #define ESP_CMD_SCAN           0x03
 #define ESP_CMD_CONNECT        0x04
 #define ESP_CMD_DISCONNECT     0x05
+#define ESP_CMD_GET_STATS      0x07
 #define ESP_CMD_SET_BAUD       0x08   // esp_wifi 0.2+
 
 #define ESP_ST_OK              0x00
@@ -421,6 +425,10 @@ static struct {
   volatile uint8_t reset_state;  // ESP32 reset via DTR/RTS, run by the USB task
   TickType_t reset_tick;
   volatile uint32_t link_ups;    // number of LINK_UP events
+
+  // diagnostic counters of this side, printed every 5s (esp_stats_print)
+  volatile uint32_t st_rx_eth, st_rx_crc, st_rx_slip, st_rx_nopbuf, st_rx_qfull;
+  volatile uint32_t st_tx_eth, st_tx_drop, st_tx_wait;
   uint32_t baud;                 // current rate of the link
   uint32_t target_baud;          // [esp] esp_baud, 0 = keep the default
   volatile uint32_t baud_req;    // rate change of this side, run by the USB task
@@ -529,6 +537,7 @@ static bool esp_send(uint8_t type, const uint8_t *hdr, uint16_t hlen, struct pbu
   esp_tx_frame(&s, type, hdr, hlen, p);
 
   // tx_mutex keeps other writers out, and the USB task only makes room
+  if(xStreamBufferSpacesAvailable(esp.tx_stream) < s.len) esp.st_tx_wait++;
   while(xStreamBufferSpacesAvailable(esp.tx_stream) < s.len) {
     if(esp.idx < 0 || xTaskGetTickCount() - start >= wait) {
       xSemaphoreGive(esp.tx_mutex);
@@ -557,7 +566,9 @@ static err_t esp_netif_output(struct netif *netif, struct pbuf *p) {
   // nanoport bridge) to the link speed. Dropping at once made every TCP
   // upload burst lose frames. Only if the link stays congested the frame
   // is dropped, like on any NIC, and TCP resends it.
-  esp_send(ESP_FT_ETH, NULL, 0, p, pdMS_TO_TICKS(ESP_TX_WAIT_MS));
+  esp.st_tx_eth++;
+  if(!esp_send(ESP_FT_ETH, NULL, 0, p, pdMS_TO_TICKS(ESP_TX_WAIT_MS)))
+    esp.st_tx_drop++;
   return ERR_OK;
 }
 
@@ -591,7 +602,7 @@ static void esp_rx_frame(const uint8_t *f, uint16_t len) {
   uint16_t crc = 0xffff;
   for(int i=0;i<len-2;i++) crc = esp_crc16(crc, f[i]);
   if(crc != ((f[len-2] << 8) | f[len-1]))
-    return;     // corrupted, or e.g. the ESP32 boot ROM text
+  { esp.st_rx_crc++; return; }   // corrupted, or e.g. the ESP32 boot ROM text
   esp.last_rx = xTaskGetTickCount();
 
   const uint8_t *p = f + 1;
@@ -610,9 +621,13 @@ static void esp_rx_frame(const uint8_t *f, uint16_t len) {
         // mouse and the ESP32 link stop as well. The tcpip thread handles
         // the frame like the cyw43 frames, below the nanoport task. If its
         // queue is full, the frame is dropped like on any congested NIC.
-        if(tcpip_try_callback(esp_rx_input, pb) != ERR_OK)
+        esp.st_rx_eth++;
+        if(tcpip_try_callback(esp_rx_input, pb) != ERR_OK) {
+          esp.st_rx_qfull++;
           pbuf_free(pb);
-      }
+        }
+      } else
+        esp.st_rx_nopbuf++;
     }
     break;
 
@@ -657,13 +672,13 @@ static void esp_rx_byte(uint8_t b) {
     esp.rx_esc = false;
     if(b == ESP_SLIP_ESC_END)      b = ESP_SLIP_END;
     else if(b == ESP_SLIP_ESC_ESC) b = ESP_SLIP_ESC;
-    else { esp.rx_bad = true; return; }
+    else { esp.rx_bad = true; esp.st_rx_slip++; return; }
   } else if(b == ESP_SLIP_ESC) {
     esp.rx_esc = true;
     return;
   }
 
-  if(esp.rx_len >= ESP_FRAME_MAX) { esp.rx_bad = true; return; }
+  if(esp.rx_len >= ESP_FRAME_MAX) { esp.rx_bad = true; esp.st_rx_slip++; return; }
   esp.rx_buf[esp.rx_len++] = b;
 }
 
@@ -1028,7 +1043,35 @@ static void esp_autoconnect(void) {
     debugf("ESP: connect failed");
 }
 
+// Diagnostics, every 5s on the debug console (also via telnet): the
+// counters of this side, of the ESP32 (GET_STATS) and of the nanoport bridge
+static void esp_stats_print(void) {
+  uint8_t st[32];
+  uint16_t len = 0;
+  int r = esp_command(ESP_CMD_GET_STATS, NULL, 0, st, sizeof(st), &len, 1000);
+
+  debugf("ESPSTAT host: rx_eth %lu crc %lu slip %lu nopbuf %lu qfull %lu | tx_eth %lu wait %lu drop %lu",
+         (unsigned long)esp.st_rx_eth, (unsigned long)esp.st_rx_crc, (unsigned long)esp.st_rx_slip,
+         (unsigned long)esp.st_rx_nopbuf, (unsigned long)esp.st_rx_qfull,
+         (unsigned long)esp.st_tx_eth, (unsigned long)esp.st_tx_wait, (unsigned long)esp.st_tx_drop);
+  if(r == ESP_ST_OK && len >= 28) {
+    uint32_t v[7];
+    for(int i=0;i<7;i++)
+      v[i] = st[4*i] | (st[4*i+1] << 8) | (st[4*i+2] << 16) | ((uint32_t)st[4*i+3] << 24);
+    debugf("ESPSTAT esp32: eth_to_wifi %lu wifi_to_eth %lu drop_to_wifi %lu drop_to_host %lu rx_crc %lu rx_slip %lu rx_uart_ovf %lu",
+           (unsigned long)v[0], (unsigned long)v[1], (unsigned long)v[2], (unsigned long)v[3],
+           (unsigned long)v[4], (unsigned long)v[5], (unsigned long)v[6]);
+  } else
+    debugf("ESPSTAT esp32: GET_STATS failed (%d)", r);
+  debugf("ESPSTAT stream free %u, heap free %u", (unsigned)xStreamBufferSpacesAvailable(esp.tx_stream),
+         (unsigned)xPortGetFreeHeapSize());
+#ifdef ENABLE_NANOPORT
+  nanoport_print_stats();
+#endif
+}
+
 static void esp_wifi_task(__attribute__((unused)) void *parms) {
+  TickType_t last_stats = xTaskGetTickCount();
   esp_event_t ev;
 
   for(;;) {
@@ -1092,6 +1135,11 @@ static void esp_wifi_task(__attribute__((unused)) void *parms) {
       esp_attach();
     }
 
+    if(esp.registered && xTaskGetTickCount() - last_stats >= pdMS_TO_TICKS(5000)) {
+      last_stats = xTaskGetTickCount();
+      esp_stats_print();
+    }
+
     // all pending events have been handled (e.g. a BOOT right after the
     // MOUNT) and config.ini has been read: connect as configured there
     if(esp.registered && esp.autoconnect && inifile_config_is_read() &&
@@ -1120,7 +1168,7 @@ static bool esp_init(void) {
   esp.evt_queue = xQueueCreate(ESP_EVT_QUEUE_LEN, sizeof(esp_event_t));
 
   if(esp.rx_buf && esp.tx_stream && esp.tx_mutex && esp.cmd_mutex && esp.rsp_sem && esp.evt_queue &&
-     xTaskCreate(esp_wifi_task, "esp_wifi", 1024, NULL, configMAX_PRIORITIES-10, NULL) == pdPASS)
+     xTaskCreate(esp_wifi_task, "esp_wifi", 1536, NULL, configMAX_PRIORITIES-10, NULL) == pdPASS)
     return true;
 
   usb_debugf("ESP: out of memory");
