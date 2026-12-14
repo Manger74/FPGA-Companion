@@ -160,6 +160,10 @@
 // TX buffer should be able to hold an ethernet frame
 #define CFG_TUH_CDC_TX_BUFSIZE 2048
 
+// The esp_wifi data towards the adapter goes out in own multi packet bulk
+// transfers (tuh_edpt_xfer(), see mcu_hw_esp_wifi_poll())
+#define CFG_TUH_API_EDPT_XFER  1
+
 // Set Line Coding on enumeration/mounted, value for cdc_line_coding_t
 // bit rate = 921600 (esp_wifi default), 1 stop bit, no parity, 8 bit data width
 #define CFG_TUH_CDC_LINE_CODING_ON_ENUM   { 921600, CDC_LINE_CONDING_STOP_BITS_1, CDC_LINE_CODING_PARITY_NONE, 8 }
