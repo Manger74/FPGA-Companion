@@ -1115,7 +1115,8 @@ static void esp_autoconnect(void) {
     debugf("ESP: connect failed");
 }
 
-// Diagnostics, every 5s on the debug console (also via telnet): the
+// Diagnostics, every 5s on the debug console (also via telnet) if [esp]
+// stats=1 is set in config.ini: the
 // counters of this side, of the ESP32 (GET_STATS) and of the nanoport bridge
 static void esp_stats_print(void) {
   uint8_t st[32];
@@ -1227,7 +1228,9 @@ static void esp_wifi_task(__attribute__((unused)) void *parms) {
       last_attach = xTaskGetTickCount();
     }
 
-    if(esp.registered && xTaskGetTickCount() - last_stats >= pdMS_TO_TICKS(5000)) {
+    // [esp] stats=1 in config.ini: diagnostic counters every 5s
+    if(esp.registered && inifile_config_get_int("esp", "stats", 0) &&
+       xTaskGetTickCount() - last_stats >= pdMS_TO_TICKS(5000)) {
       last_stats = xTaskGetTickCount();
       esp_stats_print();
     }
