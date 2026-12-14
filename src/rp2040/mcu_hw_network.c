@@ -1145,6 +1145,8 @@ static void esp_stats_print(void) {
 
 static void esp_wifi_task(__attribute__((unused)) void *parms) {
   TickType_t last_stats = xTaskGetTickCount();
+  TickType_t last_attach = xTaskGetTickCount();
+  uint32_t attach_tries = 0;
   esp_event_t ev;
 
   for(;;) {
@@ -1153,6 +1155,8 @@ static void esp_wifi_task(__attribute__((unused)) void *parms) {
       case ESP_EV_MOUNT:
         esp_detach();          // the old one, if unplugged and replugged quickly
         esp.attach_reset = false;
+        attach_tries = 0;
+        last_attach = xTaskGetTickCount();
         esp_attach();
         break;
 
@@ -1206,6 +1210,21 @@ static void esp_wifi_task(__attribute__((unused)) void *parms) {
       esp.baud = ESP_BAUD_DEFAULT;
       esp.attach_reset = false;
       esp_attach();
+    }
+
+    // Plugged in while running, the ESP32 is powered up together with the
+    // USB-serial chip and may still be booting (WiFi init, autoconnect) when
+    // GET_INFO is sent. Its BOOT event is often sent before the host has
+    // opened the port and is lost, and not every stick has the DTR/RTS
+    // auto reset circuit. So keep trying while it's plugged in, every 3s,
+    // with another reset every third try.
+    if(esp.idx >= 0 && !esp.registered &&
+       xTaskGetTickCount() - last_attach >= pdMS_TO_TICKS(3000)) {
+      attach_tries++;
+      debugf("ESP: not attached yet, retry %lu", (unsigned long)attach_tries);
+      if(attach_tries % 3 == 0) esp.attach_reset = false;
+      esp_attach();
+      last_attach = xTaskGetTickCount();
     }
 
     if(esp.registered && xTaskGetTickCount() - last_stats >= pdMS_TO_TICKS(5000)) {
