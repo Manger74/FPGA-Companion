@@ -401,7 +401,7 @@ void mcu_hw_asix_start(void) {
 #define ESP_TX_STREAM_SIZE     4096
 #endif
 // lwIP output waits this long for room before it drops a frame
-#define ESP_TX_WAIT_MS         20
+#define ESP_TX_WAIT_MS         100
 #define ESP_EVT_QUEUE_LEN      8
 
 // requests to the esp_wifi task, besides the ESP_EVT_* events of the ESP32
@@ -428,7 +428,7 @@ static struct {
 
   // diagnostic counters of this side, printed every 5s (esp_stats_print)
   volatile uint32_t st_rx_eth, st_rx_crc, st_rx_slip, st_rx_nopbuf, st_rx_qfull;
-  volatile uint32_t st_tx_eth, st_tx_drop, st_tx_wait;
+  volatile uint32_t st_tx_eth, st_tx_drop, st_tx_wait, st_tx_xfer_fail;
   uint32_t baud;                 // current rate of the link
   uint32_t target_baud;          // [esp] esp_baud, 0 = keep the default
   volatile uint32_t baud_req;    // rate change of this side, run by the USB task
@@ -719,6 +719,59 @@ static void esp_reset_poll(uint8_t idx) {
   }
 }
 
+// Bulk OUT endpoint of the adapter, found in its configuration descriptor.
+// TinyUSB's CDC host moves one wMaxPacketSize (64 byte) packet per transfer
+// and each of them needs a round trip through tuh_task, which often misses
+// the next 1ms frame: that capped the link towards the ESP32 at ~20 kB/s and
+// throttled every upload. Data towards the ESP32 therefore goes out in own
+// multi packet transfers of up to ESP_XFER_SIZE bytes (tuh_edpt_xfer()), one
+// in flight, and PIO-USB moves one packet in every frame by itself. Without
+// an endpoint (descriptor not readable) the CDC FIFO is used as before.
+#define ESP_XFER_SIZE 2048
+static struct {
+  volatile uint8_t daddr, ep_out;   // ep_out 0: not known, use tuh_cdc_write()
+  volatile bool busy;
+  uint16_t ep_size;
+} esp_bulk;
+CFG_TUH_MEM_SECTION static struct {
+  TUH_EPBUF_DEF(cfg, 256);
+  TUH_EPBUF_DEF(tx, ESP_XFER_SIZE);
+} esp_epbuf;
+
+static void esp_xfer_done(tuh_xfer_t *xfer) {
+  if(xfer->result != XFER_RESULT_SUCCESS)
+    usb_debugf("ESP: bulk out failed (%d)", xfer->result);
+  esp_bulk.busy = false;
+}
+
+// the first bulk OUT endpoint of the CDC interface or the one following it
+// (CDC-ACM data interface); vendor chips (CH34x, CP210x, FTDI) have only one
+static void esp_cfg_done(tuh_xfer_t *xfer) {
+  uint8_t itf = (uint8_t)xfer->user_data;
+  if(xfer->result != XFER_RESULT_SUCCESS || esp.idx < 0) {
+    usb_debugf("ESP: no configuration descriptor, using CDC writes");
+    return;
+  }
+  const uint8_t *d = esp_epbuf.cfg, *end = d + xfer->actual_len;
+  int cur_itf = -1;
+  while(d + 2 <= end && d[0] >= 2 && d + d[0] <= end) {
+    if(d[1] == TUSB_DESC_INTERFACE && d[0] >= 3)
+      cur_itf = d[2];
+    else if(d[1] == TUSB_DESC_ENDPOINT && d[0] >= 7 &&
+       (cur_itf == itf || cur_itf == itf + 1) &&
+       !(d[2] & TUSB_DIR_IN_MASK) && (d[3] & 3) == TUSB_XFER_BULK) {
+      esp_bulk.ep_size = d[4] | (d[5] << 8);
+      esp_bulk.daddr = xfer->daddr;
+      esp_bulk.ep_out = d[2];
+      usb_debugf("ESP: bulk out endpoint %02x, wMaxPacketSize %u, %u byte transfers",
+                 d[2], esp_bulk.ep_size, ESP_XFER_SIZE);
+      return;
+    }
+    d += d[0];
+  }
+  usb_debugf("ESP: no bulk out endpoint found, using CDC writes");
+}
+
 // called frequently from the USB task
 void mcu_hw_esp_wifi_poll(void) {
   int8_t idx = esp.idx;
@@ -731,6 +784,25 @@ void mcu_hw_esp_wifi_poll(void) {
     esp.baud_req = 0;
 
   if(xStreamBufferIsEmpty(esp.tx_stream)) return;
+
+  if(esp_bulk.ep_out) {
+    if(esp_bulk.busy) return;
+    size_t n = xStreamBufferReceive(esp.tx_stream, esp_epbuf.tx, ESP_XFER_SIZE, 0);
+    if(!n) return;
+    tuh_xfer_t xfer = {
+      .daddr = esp_bulk.daddr, .ep_addr = esp_bulk.ep_out,
+      .buflen = n, .buffer = esp_epbuf.tx,
+      .complete_cb = esp_xfer_done, .user_data = 0
+    };
+    esp_bulk.busy = true;
+    if(!tuh_edpt_xfer(&xfer)) {
+      // e.g. the endpoint is still busy with a CDC transfer: the SLIP data
+      // is lost, the ESP32 drops the broken frame and TCP resends it
+      esp_bulk.busy = false;
+      esp.st_tx_xfer_fail++;
+    }
+    return;
+  }
 
   uint32_t avail = tuh_cdc_write_available(idx);
   bool written = false;
@@ -1063,8 +1135,9 @@ static void esp_stats_print(void) {
            (unsigned long)v[4], (unsigned long)v[5], (unsigned long)v[6]);
   } else
     debugf("ESPSTAT esp32: GET_STATS failed (%d)", r);
-  debugf("ESPSTAT stream free %u, heap free %u", (unsigned)xStreamBufferSpacesAvailable(esp.tx_stream),
-         (unsigned)xPortGetFreeHeapSize());
+  debugf("ESPSTAT stream free %u, heap free %u, bulk out %02x xfer_fail %lu",
+         (unsigned)xStreamBufferSpacesAvailable(esp.tx_stream), (unsigned)xPortGetFreeHeapSize(),
+         esp_bulk.ep_out, (unsigned long)esp.st_tx_xfer_fail);
 #ifdef ENABLE_NANOPORT
   nanoport_print_stats();
 #endif
@@ -1213,7 +1286,18 @@ void tuh_cdc_mount_cb(uint8_t idx) {
   esp.rx_esc = esp.rx_bad = false;
   esp.reset_state = 0;
   xStreamBufferReset(esp.tx_stream);
+  esp_bulk.ep_out = 0;
+  esp_bulk.busy = false;
   esp.idx = idx;
+
+  uint16_t vid = 0, pid = 0;
+  tuh_vid_pid_get(itf_info.daddr, &vid, &pid);
+  usb_debugf("ESP: adapter %04x:%04x", vid, pid);
+
+  // look up the bulk OUT endpoint for the faster multi packet transfers
+  if(!tuh_descriptor_get_configuration(itf_info.daddr, 0, esp_epbuf.cfg, sizeof(esp_epbuf.cfg),
+                                       esp_cfg_done, itf_info.desc.bInterfaceNumber))
+    usb_debugf("ESP: configuration request failed, using CDC writes");
 
   esp_event_t ev = { .type = ESP_EV_MOUNT };
   xQueueSend(esp.evt_queue, &ev, 0);
@@ -1229,6 +1313,8 @@ void tuh_cdc_umount_cb(uint8_t idx) {
   if(idx != esp.idx) return;
   esp.idx = -1;
   esp.reset_state = 0;
+  esp_bulk.ep_out = 0;
+  esp_bulk.busy = false;
 
   // release a task waiting for an answer
   bool waiting = false;
