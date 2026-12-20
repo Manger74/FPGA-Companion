@@ -14,6 +14,9 @@
 #include "usbh_msc.h"
 #include "usb_def.h"
 #include "bflb_name.h"
+#include "sysinit.h"
+#include "bflb_efuse.h"
+#include "bflb_sf_ctrl.h"
 #include "../usb_controller_maps.h"
 #include "ff.h"
 #include "fatfs_diskio_register.h"
@@ -62,8 +65,10 @@
 #include <lwip/pbuf.h>
 #include <lwip/tcp.h>
 #include <lwip/dns.h>
+#ifdef CONFIG_WIFI6
 #include "wifi_mgmr_ext.h"
 #include "rfparam_adapter.h"
+#endif
 
 #include "bflb_rtc.h" 
 #include "board.h"
@@ -71,14 +76,14 @@
 #include "timers.h"
 #include "bflb_irq.h"
 #include "../at_wifi.h"
+#include <time.h>
 
 //#define DEBUG_JTAG
 //#define DEBUG_TAP
 
-extern void bl_show_chipinfo(void);
-
 #ifdef TANG_CONSOLE60K
 #warning "Building for TANG_CONSOLE60K internal BL616"
+#define BOARD_NAME "Console60k"
 #include "../jtag.h"
 #include "./sdc_direct.h"
 #define PIN_JTAGSEL  GPIO_PIN_28
@@ -86,24 +91,28 @@ extern void bl_show_chipinfo(void);
 #define PIN_UART_RX  GPIO_PIN_22
 #elif TANG_NANO20K
 #warning "Building for TANG_NANO20K internal BL616"
+#define BOARD_NAME "Nano20k"
 #include "../jtag.h"
 #include "./sdc_direct.h"
 #define PIN_UART_TX  GPIO_PIN_11
 #define PIN_UART_RX  GPIO_PIN_20
 #elif TANG_NANO20K_V3923
 #warning "Building for TANG_NANO20K internal BL616 v3923"
+#define BOARD_NAME "Nano20k v3923"
 #include "../jtag.h"
 #include "./sdc_direct.h"
 #define PIN_UART_TX  GPIO_PIN_11
 #define PIN_UART_RX  GPIO_PIN_20
 #elif M0S_DOCK
 #warning "Building for M0S DOCK BL616"
+#define BOARD_NAME "M0S Dock"
 #include "../jtag.h"
 #include "./sdc_direct.h"
 #define PIN_UART_TX  GPIO_PIN_21
 #define PIN_UART_RX  GPIO_PIN_22
 #elif TANG_MEGA138KPRO
 #warning "Building for TANG_MEGA138KPRO internal BL616"
+#define BOARD_NAME "Mega138kPro"
 #include "../jtag.h"
 #include "./sdc_direct.h"
 #define PIN_JTAGSEL  GPIO_PIN_10
@@ -111,13 +120,15 @@ extern void bl_show_chipinfo(void);
 #define PIN_UART_RX  GPIO_PIN_22
 #elif TANG_MEGA60K
 #warning "Building for TANG_MEGA60K internal BL616"
+#define BOARD_NAME "Mega60k"
 #include "../jtag.h"
 #include "./sdc_direct.h"
 #define PIN_JTAGSEL  GPIO_PIN_28
-#define PIN_UART_TX  GPIO_PIN_30
-#define PIN_UART_RX  GPIO_PIN_22
+#define PIN_UART_TX  GPIO_PIN_22
+#define PIN_UART_RX  GPIO_PIN_20
 #elif TANG_PRIMER25K
 #warning "Building for TANG_PRIMER25K internal BL616"
+#define BOARD_NAME "Primer25k"
 #include "../jtag.h"
 #include "./sdc_direct.h"
 #define PIN_JTAGSEL  GPIO_PIN_11
@@ -185,6 +196,22 @@ void mcu_hw_jtag_exit_gpio_out_mode(void) {
 }
 
 static void mcu_hw_jtag_init(void);
+
+// return info/version strings
+const char *mcu_get_info(int index) {
+  static const char *board_name = BOARD_NAME;
+  static const char *sdk_version = "SDK " SDK_VERSION;
+  static char gcc_version[32];
+  
+  if(index == 0)      return board_name;
+  else if(index == 1) return sdk_version;
+  else if(index == 2) {
+    sprintf(gcc_version, "GCC %d.%d.%d", __GNUC__, __GNUC_MINOR__, __GNUC_PATCHLEVEL__);
+    return gcc_version;
+  }
+
+  return NULL;
+}
 
 /* ============================================================================================= */
 /* ===============                          USB                                   ============== */
@@ -350,10 +377,6 @@ static struct usb_config {
     int nbytes;
     hid_report_t report[MAX_JS_PER_IFACE];
     uint8_t report_count;
-    struct usbh_hid_report_info cherry_report;
-    uint16_t input_report_size;
-    bool report_ids_present;
-    bool use_cherry_keyboard;
     struct usb_config *usb;
     SemaphoreHandle_t sem;
     TaskHandle_t task_handle;
@@ -363,6 +386,11 @@ static struct usb_config {
 #endif
     hid_state_t hid_state[MAX_JS_PER_IFACE];
     volatile uint8_t stop;
+    // keyboard lock lights (bit 0 Num, 1 Caps, 2 Scroll); see led_task()
+    volatile uint32_t attach;     // counts attachments of this entry
+    volatile bool leds_ok;        // its only output report is the boot LED byte
+    volatile uint8_t locks_sent;  // lights last set on the keyboard (0xff: not yet)
+    TickType_t leds_retry;        // after a failed request: not before this
   } hid_info[CONFIG_USBHOST_MAX_HID_CLASS];
 } usb_config;
 
@@ -372,6 +400,97 @@ USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX uint8_t xbox_buffer[CONFIG_USBHOST_MAX_XB
 // so one scratch buffer can be reused by every HID interface.
 USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX uint8_t report_desc[MAX_HID_REPORT_DESC_SIZE];
 USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX uint8_t dummy_report[20];
+
+// Keyboard lock lights, as the core asks for them (SPI_HID_GET_LEDS, read in
+// hid_handle_event() on the HID interrupt; see mcu_hw_kbd_leds()). A keyboard
+// plugged in gets the core's current lights; with a core that gives none they
+// stay off.
+//
+// Only keyboards whose report descriptor has no report IDs and whose output
+// report is exactly the boot keyboard's byte of LED bits get lights. The
+// SET_REPORT requests are made by one task with a private setup packet and
+// payload per interface, so a slow keyboard does not hold up any input and no
+// other request's setup packet is touched; it takes one EHCI queue head at a
+// time (CONFIG_USB_EHCI_QH_NUM has one extra for it). A failed request is
+// tried again after a second.
+USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX struct usb_setup_packet led_setup[CONFIG_USBHOST_MAX_HID_CLASS];
+USB_NOCACHE_RAM_SECTION USB_MEM_ALIGNX uint8_t led_payload[CONFIG_USBHOST_MAX_HID_CLASS][4];
+static TaskHandle_t led_task_handle;
+static volatile uint8_t core_leds;          // the lights the core last asked for
+
+static void led_task(__attribute__((unused)) void *arg) {
+  for (;;) {
+    TickType_t wait = portMAX_DELAY;
+    bool again = false;
+    TickType_t now = xTaskGetTickCount();
+
+    for (uint8_t idx = 0; idx < CONFIG_USBHOST_MAX_HID_CLASS; idx++) {
+      struct hid_info_S *hid = &usb_config.hid_info[idx];
+      uint32_t attach = hid->attach;
+      struct usbh_hid *class = hid->class;
+      if (!hid->leds_ok || hid->stop || hid->state != STATE_DETECTED ||
+          !class || !class->hport)
+        continue;
+      uint8_t want = core_leds;
+      if (want == hid->locks_sent) {
+        hid->leds_retry = 0;
+        continue;
+      }
+      if (hid->leds_retry && (int32_t)(hid->leds_retry - now) > 0) {
+        TickType_t left = hid->leds_retry - now;
+        if (left < wait) wait = left;
+        continue;
+      }
+
+      struct usb_setup_packet *setup = &led_setup[idx];
+      setup->bmRequestType = USB_REQUEST_DIR_OUT | USB_REQUEST_CLASS | USB_REQUEST_RECIPIENT_INTERFACE;
+      setup->bRequest = HID_REQUEST_SET_REPORT;
+      setup->wValue = 0x0200;                  // output report, no report ID
+      setup->wIndex = class->intf;
+      setup->wLength = 1;
+      led_payload[idx][0] = want;
+      int ret = usbh_control_transfer(class->hport, setup, led_payload[idx]);
+      usb_debugf("HID client #%d: lock lights %02x (%d)", idx, want, ret);
+
+      if (hid->attach != attach)               // unplugged meanwhile
+        continue;
+      if (ret >= 0) {
+        hid->locks_sent = want;
+        hid->leds_retry = 0;
+      } else {
+        // the keyboard may or may not have taken it: send again later
+        hid->locks_sent = 0xff;
+        hid->leds_retry = xTaskGetTickCount() + pdMS_TO_TICKS(1000);
+        if (!hid->leds_retry) hid->leds_retry = 1;
+        // CherryUSB's EHCI submit marks the urb busy before it allocates a
+        // queue head and leaves it so when there is none, which refuses every
+        // later control transfer to this keyboard. With the port's mutex held
+        // no control transfer is in flight, so the mark can be cleared.
+        if ((ret == -USB_ERR_BUSY || ret == -USB_ERR_NOMEM) &&
+            hid->attach == attach && class->hport) {
+          usb_osal_mutex_take(class->hport->mutex);
+          class->hport->ep0_urb.errorcode = 0;
+          usb_osal_mutex_give(class->hport->mutex);
+        }
+      }
+      again = true;                            // look at every entry again
+    }
+    if (!again)
+      ulTaskNotifyTake(pdTRUE, wait);
+  }
+}
+
+static void leds_wake(void) {
+  if (led_task_handle)
+    xTaskNotifyGive(led_task_handle);
+}
+
+// every keyboard with lights follows core_leds; led_task compares it with
+// what each one was last sent
+void mcu_hw_kbd_leds(uint8_t leds) {
+  core_leds = leds & 0x07;
+  leds_wake();
+}
 
 uint8_t byteScaleAnalog(int16_t xbox_val)
 {
@@ -398,17 +517,25 @@ void usbh_xbox_callback(void *arg, int nbytes) {
 bool mcu_hw_hid_present(void) {
   struct usb_config *usb = &usb_config;
 
-  for(int i=0;i<CONFIG_USBHOST_MAX_HID_CLASS;i++) {
-      if(usb->hid_info[i].state == STATE_DETECTED)
-      return true;
-    }
+  for (int i = 0; i < CONFIG_USBHOST_MAX_HID_CLASS; i++) {
+    struct hid_info_S *hid = &usb->hid_info[i];
+    if (hid->state != STATE_DETECTED)
+      continue;
 
-  for(int i=0;i<CONFIG_USBHOST_MAX_XBOX_CLASS;i++) {
+    for (uint8_t report = 0; report < hid->report_count; report++) {
+      if (hid->report[report].type == REPORT_TYPE_KEYBOARD ||
+          hid->report[report].type == REPORT_TYPE_JOYSTICK)
+        return true;
+    }
+  }
+
+  for (int i = 0; i < CONFIG_USBHOST_MAX_XBOX_CLASS; i++) {
     if(usb->xbox_info[i].state == STATE_DETECTED)
       return true;
-    }
+  }
+
   return false;
-  }  
+}
 
 
 static void xbox_parse(struct xbox_info_S *xbox) {
@@ -460,201 +587,8 @@ static void xbox_parse(struct xbox_info_S *xbox) {
     xbox->last_state_y = ay;
     usb_debugf("XBOX Joy%d: B %02x EB %02x X %02x Y %02x", xbox->js_index, state, state_btn_extra, ax, ay);
 
-    if(osd_is_visible()) {	       
-      // if OSD is visible, then process events locally
-      menu_joystick_state(state);
-    } else {
-    mcu_hw_spi_begin();
-    mcu_hw_spi_tx_u08(SPI_TARGET_HID);
-    mcu_hw_spi_tx_u08(SPI_HID_JOYSTICK);
-    mcu_hw_spi_tx_u08(xbox->js_index);
-    mcu_hw_spi_tx_u08(state);
-    mcu_hw_spi_tx_u08(ax); // gamepad analog X
-    mcu_hw_spi_tx_u08(ay); // gamepad analog Y
-    mcu_hw_spi_tx_u08(state_btn_extra); // gamepad extra buttons
-    mcu_hw_spi_end();
-    }
+    hid_joystick_push(xbox->js_index, state, ax, ay, state_btn_extra);
   }
-}
-
-static bool usbh_hid_prepare_report_info(struct hid_info_S *hid)
-{
-  struct usbh_hid_report_info *report = &hid->cherry_report;
-  uint64_t max_report_bits = 0;
-
-  hid->report_ids_present = false;
-  hid->use_cherry_keyboard = false;
-  for (uint32_t i = 0; i < report->report_item_count; i++) {
-    struct usbh_hid_report_item *item = &report->report_items[i];
-    uint64_t bit_offset = 0;
-
-    if (item->attribute.report_id != 0)
-      hid->report_ids_present = true;
-
-    for (uint32_t j = 0; j < i; j++) {
-      const struct usbh_hid_report_item *previous = &report->report_items[j];
-      if (previous->report_type == item->report_type &&
-          previous->attribute.report_id == item->attribute.report_id) {
-        bit_offset += (uint64_t)previous->attribute.report_size *
-                      previous->attribute.report_count;
-      }
-    }
-
-    if (bit_offset > UINT32_MAX)
-      return false;
-    item->report_bit_offset = (uint32_t)bit_offset;
-
-    if (item->report_type != HID_REPORT_INPUT)
-      continue;
-
-    uint64_t item_end = bit_offset +
-                        (uint64_t)item->attribute.report_size *
-                        item->attribute.report_count;
-    if (item_end > max_report_bits)
-      max_report_bits = item_end;
-
-    if (!(item->report_flags & HID_MAINITEM_CONSTANT) &&
-        item->attribute.usage_page == 0x07)
-      hid->use_cherry_keyboard = true;
-  }
-
-  uint64_t report_size = (max_report_bits + 7) / 8;
-  if (hid->report_ids_present)
-    report_size++;
-  if (report_size == 0 || report_size > MAX_REPORT_SIZE)
-    return false;
-
-  hid->input_report_size = (uint16_t)report_size;
-  return true;
-}
-
-static bool usbh_hid_read_converted_value(
-    const struct usbh_hid_report_item *item, uint32_t scalar,
-    const uint8_t *bytes, uint32_t bytes_len, uint32_t element,
-    uint32_t *value)
-{
-  uint32_t width = item->attribute.report_size;
-  uint64_t first_bit = (uint64_t)element * width;
-
-  if (width == 0 || width > 32)
-    return false;
-
-  *value = 0;
-  for (uint32_t bit = 0; bit < width; bit++) {
-    uint64_t source_bit = first_bit + bit;
-    uint8_t set;
-
-    if (bytes) {
-      if (source_bit >= (uint64_t)bytes_len * 8)
-        return false;
-      set = (bytes[source_bit / 8] >> (source_bit % 8)) & 1;
-    } else {
-      if (source_bit >= 32)
-        return false;
-      set = (scalar >> source_bit) & 1;
-    }
-
-    *value |= (uint32_t)set << bit;
-  }
-  return true;
-}
-
-static void usbh_hid_set_keyboard_usage(uint8_t *modifiers, uint8_t *keys,
-                                        uint16_t usage)
-{
-  if (usage >= 0xe0 && usage <= 0xe7) {
-    *modifiers |= (uint8_t)(1U << (usage - 0xe0));
-  } else if (usage > 3 && usage <= UINT8_MAX) {
-    keys[usage / 8] |= (uint8_t)(1U << (usage % 8));
-  }
-}
-
-static bool usbh_hid_keyboard_report_parse(struct hid_info_S *hid,
-                                           const uint8_t *report_buf,
-                                           uint32_t report_len)
-{
-  uint8_t report_id = hid->report_ids_present ? report_buf[0] : 0;
-  uint8_t modifiers = 0;
-  uint8_t keys[32] = { 0 };
-  uint64_t required_bits = 0;
-  bool has_report = false;
-
-  for (uint32_t i = 0; i < hid->cherry_report.report_item_count; i++) {
-    const struct usbh_hid_report_item *item =
-        &hid->cherry_report.report_items[i];
-    if (item->report_type != HID_REPORT_INPUT ||
-        item->attribute.report_id != report_id)
-      continue;
-
-    has_report = true;
-    uint64_t item_end = (uint64_t)item->report_bit_offset +
-                        (uint64_t)item->attribute.report_size *
-                        item->attribute.report_count;
-    if (item_end > required_bits)
-      required_bits = item_end;
-  }
-
-  if (!has_report)
-    return false;
-
-  uint64_t required_len = (required_bits + 7) / 8;
-  if (hid->report_ids_present)
-    required_len++;
-  if (report_len < required_len)
-    return false;
-
-  bool found_keyboard_data = false;
-  for (uint32_t i = 0; i < hid->cherry_report.report_item_count; i++) {
-    const struct usbh_hid_report_item *item =
-        &hid->cherry_report.report_items[i];
-    if (item->report_type != HID_REPORT_INPUT ||
-        item->attribute.report_id != report_id ||
-        (item->report_flags & HID_MAINITEM_CONSTANT) ||
-        item->attribute.usage_page != 0x07)
-      continue;
-
-    uint32_t scalar = 0;
-    uint8_t *bytes = NULL;
-    uint32_t bytes_len = 0;
-    int ret = usbh_hid_report_convert((struct usbh_hid_report_item *)item,
-                                      report_buf, &scalar, &bytes,
-                                      &bytes_len);
-    if (ret < 0)
-      return false;
-
-    found_keyboard_data = true;
-    bool variable = (item->report_flags & HID_MAINITEM_VARIABLE) != 0;
-    for (uint32_t element = 0;
-         element < item->attribute.report_count; element++) {
-      uint32_t value;
-      if (!usbh_hid_read_converted_value(item, scalar, bytes, bytes_len,
-                                         element, &value))
-        return false;
-      if (value == 0)
-        continue;
-
-      if (variable) {
-        uint16_t usage_min = item->attribute.usage_min;
-        uint16_t usage_max = item->attribute.usage_max;
-        if (usage_min > usage_max || usage_min == UINT16_MAX)
-          continue;
-        uint32_t usage_count = (uint32_t)usage_max - usage_min + 1;
-        uint16_t usage = usage_min +
-                         (element < usage_count ? element : usage_count - 1);
-        usbh_hid_set_keyboard_usage(&modifiers, keys, usage);
-      } else {
-        if (value <= 3)
-          return false;
-        usbh_hid_set_keyboard_usage(&modifiers, keys, (uint16_t)value);
-      }
-    }
-  }
-
-  if (!found_keyboard_data)
-    return false;
-
-  kbd_parse_usage_state(&hid->hid_state[0].kbd, modifiers, keys);
-  return true;
 }
 
 // each HID client gets itws own thread which submits urbs
@@ -674,14 +608,12 @@ static void usbh_hid_client_thread(void *argument) {
   usb_debugf("report type: 0x%04x          ", hid->report[0].type);
 
   const UsbGamepadMap *map;
-  size_t len = hid->use_cherry_keyboard ? hid->input_report_size : 0;
-  if (!hid->use_cherry_keyboard) {
-    for (uint8_t i = 0; i < hid->report_count; i++) {
-      size_t report_len = hid->report[i].report_size +
-          (hid->report[i].report_id_present ? 1 : 0);
-      if (report_len > len)
-        len = report_len;
-    }
+  size_t len = 0;
+  for (uint8_t i = 0; i < hid->report_count; i++) {
+    size_t report_len = hid->report[i].report_size +
+        (hid->report[i].report_id_present ? 1 : 0);
+    if (report_len > len)
+      len = report_len;
   }
   if (len == 0 || len > sizeof(hid_buffer[0])) {
     usb_debugf("HID client #%d: input report too large (%u bytes)",
@@ -734,7 +666,7 @@ static void usbh_hid_client_thread(void *argument) {
                     hid->class->hport,
                     hid->class->intin,
                     hid->buffer, len,
-                    hid_interval_ms,
+                    0,
                     usbh_hid_callback, hid);
 
   if (hid->class->hport->device_desc.idVendor == 0x2dc8 && hid->class->hport->device_desc.idProduct == 0x3105) {
@@ -768,7 +700,7 @@ static void usbh_hid_client_thread(void *argument) {
                       hid->class->hport,
                       hid->class->intin,
                       hid->buffer, len,
-                      hid_interval_ms,
+                      0,
                       usbh_hid_callback, hid);
 
     int ret = usbh_submit_urb(&hid->class->intin_urb);
@@ -782,6 +714,12 @@ static void usbh_hid_client_thread(void *argument) {
 
       if (ret != -USB_ERR_TIMEOUT)
         usb_debugf("HID client #%d: submit failed, %d", hid->index, ret);
+
+      // CherryUSB's EHCI submit marks the urb busy before it allocates a
+      // queue head and leaves it so when there is none, which would refuse
+      // every later submit; the urb is not in flight, so clear the mark.
+      if (ret == -USB_ERR_NOMEM)
+        hid->class->intin_urb.errorcode = 0;
 
       vTaskDelay(pdMS_TO_TICKS(10));
       continue;
@@ -799,20 +737,26 @@ static void usbh_hid_client_thread(void *argument) {
       break;
 
     if (hid->nbytes > 0) {
-      if (hid->use_cherry_keyboard)
-        usbh_hid_keyboard_report_parse(hid, hid->buffer, hid->nbytes);
-      else if (!hid->report[0].report_id_present)
+      if (!hid->report[0].report_id_present) {
         hid_parse(&hid->report[0], &hid->hid_state[0],
                   hid->buffer, hid->nbytes);
+      }
       else if (hid->nbytes > 0) {
         for (uint8_t i = 0; i < hid->report_count; i++) {
           uint16_t report_len = hid->report[i].report_size +
               (hid->report[i].report_id_present ? 1 : 0);
+          bool rii_media_report =
+              hid->class->hport->device_desc.idVendor == 0x1997 &&
+              hid->class->hport->device_desc.idProduct == 0x2433 &&
+              hid->report[i].type == REPORT_TYPE_MOUSE &&
+              hid->nbytes == 3 &&
+              hid->buffer[0] != hid->report[i].report_id;
           if (hid->report[i].report_id_present &&
-              hid->buffer[0] == hid->report[i].report_id &&
-              (size_t)hid->nbytes >= report_len)
+              ((hid->buffer[0] == hid->report[i].report_id &&
+                (size_t)hid->nbytes >= report_len) ||
+               rii_media_report))
             hid_parse(&hid->report[i], &hid->hid_state[i],
-                      hid->buffer, report_len);
+                      hid->buffer, rii_media_report ? hid->nbytes : report_len);
         }
       }
     }
@@ -833,7 +777,11 @@ static void usbh_hid_client_thread(void *argument) {
 
   usb_debugf("HID client #%d: stopping", hid->index);
   for (uint8_t i = 0; i < hid->report_count; i++) {
-    if (hid->hid_state[i].joystick.js_index != NO_JOYSTICK) {
+    if (hid->report[i].type == REPORT_TYPE_KEYBOARD)
+      kbd_release_all(&hid->hid_state[i].kbd);
+    // js_index shares its byte with the state of other report types
+    if (hid->report[i].type == REPORT_TYPE_JOYSTICK &&
+        hid->hid_state[i].joystick.js_index != NO_JOYSTICK) {
       hid_release_joystick(hid->hid_state[i].joystick.js_index);
       hid->hid_state[i].joystick.js_index = NO_JOYSTICK;
     }
@@ -1009,7 +957,7 @@ static void usbh_xbox_client_thread(void *argument) {
                     xbox->class->hport, 
                     xbox->class->intin, 
                     xbox->buffer, XBOX_REPORT_SIZE,
-                    hid_interval_ms,
+                    0,
                     usbh_xbox_callback, xbox);
 
     int ret = usbh_submit_urb(&xbox->class->intin_urb);
@@ -1087,7 +1035,6 @@ void usbh_hid_run(struct usbh_hid *hid_class)
     struct hid_info_S *hid = &usb->hid_info[i];
     memset(hid->report, 0, sizeof(hid->report));
     memset(hid->hid_state, 0, sizeof(hid->hid_state));
-    memset(&hid->cherry_report, 0, sizeof(hid->cherry_report));
     hid->report_count = 0;
     for (uint8_t report = 0; report < MAX_JS_PER_IFACE; report++)
       hid->hid_state[report].joystick.js_index = NO_JOYSTICK;
@@ -1132,31 +1079,25 @@ void usbh_hid_run(struct usbh_hid *hid_class)
         }
       }
     }
-    int cherry_parse_result = usbh_hid_parse_report_descriptor(
-    report_desc, hid_class->report_size,
-        &usb->hid_info[i].cherry_report);
-    if (cherry_parse_result == 0 &&
-        usbh_hid_prepare_report_info(&usb->hid_info[i])) {
-      if (usb->hid_info[i].use_cherry_keyboard)
-        usb->hid_info[i].report[0].type = REPORT_TYPE_KEYBOARD;
-    }
-    if (usb->hid_info[i].use_cherry_keyboard)
-      usb->hid_info[i].report_count = 1;
-  
-    if (!usb->hid_info[i].use_cherry_keyboard && !project_report_parsed) {
-      usb->hid_info[i].state = STATE_FAILED;
-      return;
-    }
-
-    if (usb->hid_info[i].report[0].type == REPORT_TYPE_KEYBOARD &&
-        !usb->hid_info[i].use_cherry_keyboard) {
-      usb_debugf("HID keyboard report descriptor is unsupported");
+    if (!project_report_parsed) {
       usb->hid_info[i].state = STATE_FAILED;
       return;
     }
 
     usb->hid_info[i].stop = 0;
+    usb->hid_info[i].attach++;
+    usb->hid_info[i].locks_sent = 0xff;      // not yet set
+    usb->hid_info[i].leds_retry = 0;
+    usb->hid_info[i].leds_ok = hid->report[0].type == REPORT_TYPE_KEYBOARD &&
+      !hid->report[0].report_id_present &&
+      hid_leds_boot_layout(report_desc, hid_class->report_size);
     usb->hid_info[i].state = STATE_DETECTED;
+    menu_notify(MENU_EVENT_NONE);
+    if (usb->hid_info[i].leds_ok) {
+      if (!led_task_handle)
+        xTaskCreate(led_task, (char *)"led_task", 512, NULL, configMAX_PRIORITIES - 4, &led_task_handle);
+      leds_wake();
+    }
   }
 
   xTaskCreate(usbh_hid_client_thread, (char *)"hid_task", 1024,
@@ -1167,10 +1108,14 @@ void usbh_hid_stop(struct usbh_hid *hid_class)
 {
   uint8_t i = hid_class->minor;
   usb_config.hid_info[i].stop = 1;
+  usb_config.hid_info[i].leds_ok = false;
+  usb_config.hid_info[i].attach++;
 
   for (uint8_t report = 0;
        report < usb_config.hid_info[i].report_count; report++) {
-    if (usb_config.hid_info[i].hid_state[report].joystick.js_index !=
+    // js_index shares its byte with the state of other report types
+    if (usb_config.hid_info[i].report[report].type == REPORT_TYPE_JOYSTICK &&
+        usb_config.hid_info[i].hid_state[report].joystick.js_index !=
         NO_JOYSTICK) {
       hid_release_joystick(
           usb_config.hid_info[i].hid_state[report].joystick.js_index);
@@ -1178,6 +1123,8 @@ void usbh_hid_stop(struct usbh_hid *hid_class)
           NO_JOYSTICK;
     }
   }
+  usb_config.hid_info[i].state = STATE_NONE;
+  menu_notify(MENU_EVENT_NONE);
 }
 
 void usbh_xbox_run(struct usbh_xbox *xbox_class) {
@@ -1211,6 +1158,7 @@ void usbh_xbox_run(struct usbh_xbox *xbox_class) {
     
     usb->xbox_info[i].stop = 0;
     usb->xbox_info[i].state = STATE_DETECTED;
+    menu_notify(MENU_EVENT_NONE);
   }
 
   xTaskCreate(usbh_xbox_client_thread, (char *)"xbox_task", 2048,
@@ -1225,6 +1173,9 @@ void usbh_xbox_stop(struct usbh_xbox *xbox_class) {
     hid_release_joystick(usb_config.xbox_info[i].js_index);
     usb_config.xbox_info[i].js_index = NO_JOYSTICK;
   }
+
+  usb_config.xbox_info[i].state = STATE_NONE;
+  menu_notify(MENU_EVENT_NONE);
 }
 
 static struct bflb_device_s *usb_dev;
@@ -1428,8 +1379,6 @@ static const uint32_t any_alloc_order[] = {
 };
 
 extern void bl_show_flashinfo(void);
-extern void bl_show_log(void);
-extern void bl_show_component_version(void);
 
 #define CONSOLE_BAUDRATE 2000000
 
@@ -1527,45 +1476,41 @@ static void console_init() {
 #endif
 }
 
-#ifdef CONFIG_HIGH_ISR_STACK
-void bflb_wfa_init(void)
-{
-    extern void interrupt1_handler(void);
-    bflb_irq_attach(MAC_INT_PROT_TRIGGER_IRQn, (irq_callback)interrupt1_handler, NULL);
-    bflb_irq_enable(MAC_INT_PROT_TRIGGER_IRQn);
-    extern void csi_vic_set_prio(int32_t IRQn, uint32_t priority);
-    csi_vic_set_prio(MAC_INT_PROT_TRIGGER_IRQn, 2);
-}
-#endif
-
+#ifdef CONFIG_WIFI6
 static void wifi_init(void);
+#endif
 static void sntp_enable_dhcp_servers(void);
 static void sntp_start_from_task(void);
 
-// local board_init used as a replacemement for global board_init
-static void mn_board_init(void) {
-    int ret = -1;
-    uintptr_t flag;
-    size_t heap_len;
-    uint32_t xtal_value = 0;
+static uintptr_t board_irq_flags;
+static int board_flash_ret = -1;
 
-    /* lock */
-    flag = bflb_irq_save();
+static void board_sysinit_flash(const void *arg) {
+    (void)arg;
+    board_irq_flags = bflb_irq_save();
 
-#ifndef CONFIG_BOARD_FLASH_INIT_SKIP
     /* flash init */
-    ret = bflb_flash_init();
-#ifndef CONFIG_BOARD_FLASH_LOW_SPEED
+    board_flash_ret = bflb_flash_init();
     /* flash clock frequency increased to 80MHz */
     board_set_flash_80m();
-#endif
-#endif
+}
 
+SYSINIT(board_flash, SI_SUB_HW, SI_ORDER_FIRST, board_sysinit_flash, NULL);
+
+static void board_sysinit_clock(const void *arg) {
+    (void)arg;
     /* system clock */
     system_clock_init();
 
-    peripheral_clock_init();
+    bflb_rtc_init(NULL, BFLB_RTC_32K_CLK_RC);
 
+    peripheral_clock_init();
+}
+
+SYSINIT(board_clock, SI_SUB_CLOCK, SI_ORDER_FIRST, board_sysinit_clock, NULL);
+
+static void board_sysinit_irq(const void *arg) {
+    (void)arg;
     /* irq init */
     bflb_irq_initialize();
 
@@ -1573,9 +1518,6 @@ static void mn_board_init(void) {
     extern void interrupt0_handler(void);
     bflb_irq_attach(WIFI_IRQn, (irq_callback)interrupt0_handler, NULL);
     bflb_irq_enable(WIFI_IRQn);
-#endif
-#ifdef CONFIG_HIGH_ISR_STACK
-    bflb_wfa_init();
 #endif
 
     gpio = bflb_device_get_by_name("gpio");
@@ -1603,8 +1545,21 @@ static void mn_board_init(void) {
     bflb_gpio_deinit(gpio, GPIO_PIN_29);
     bflb_gpio_deinit(gpio, GPIO_PIN_30);
 
+}
+
+SYSINIT(board_irq, SI_SUB_INTR, SI_ORDER_FIRST, board_sysinit_irq, NULL);
+
+static void board_sysinit_console(const void *arg) {
+    (void)arg;
     /* console init (uart or wo) */
     console_init();
+}
+
+SYSINIT(board_console, SI_SUB_DRIVERS, SI_ORDER_FIRST, board_sysinit_console, NULL);
+
+static void board_sysinit_heap(const void *arg) {
+    size_t heap_len;
+    (void)arg;
 
     /* ram heap init */
     mem_manager_init();
@@ -1617,6 +1572,76 @@ static void mn_board_init(void) {
     debugf("ocram heap size: %d Kbyte",((size_t)&__HeapLimit - (size_t)&__HeapBase) / 1024);
 
     mm_heap_set_any_alloc_order(any_alloc_order, sizeof(any_alloc_order) / sizeof(any_alloc_order[0]));
+}
+
+SYSINIT(board_heap, SI_SUB_DRIVERS, SI_ORDER_SECOND, board_sysinit_heap, NULL);
+
+static void bl_show_log(void) {
+    puts("\r\n");
+    puts("  ____               __  __      _       _       _     \r\n");
+    puts(" |  _ \\             / _|/ _|    | |     | |     | |    \r\n");
+    puts(" | |_) | ___  _   _| |_| |_ __ _| | ___ | | __ _| |__  \r\n");
+    puts(" |  _ < / _ \\| | | |  _|  _/ _` | |/ _ \\| |/ _` | '_ \\ \r\n");
+    puts(" | |_) | (_) | |_| | | | || (_| | | (_) | | (_| | |_) |\r\n");
+    puts(" |____/ \\___/ \\__,_|_| |_| \\__,_|_|\\___/|_|\\__,_|_.__/ \r\n");
+    puts("\r\n");
+    puts("Build:" __TIME__ ", " __DATE__ "\r\n");
+    puts("Copyright (c) 2022 Bouffalolab team\r\n");
+}
+
+static const char *bl_sys_version(const char ***ctx) {
+    extern uint8_t _version_info_section_start;
+    extern uint8_t _version_info_section_end;
+    const char **const version_section_start = (const char **)&_version_info_section_start;
+    const char **const version_section_end = (const char **)&_version_info_section_end;
+    const char *version_str;
+
+    if (NULL == (*ctx)) {
+        (*ctx) = version_section_start;
+    }
+    if (version_section_end == (*ctx)) {
+        return NULL;
+    }
+    version_str = (**ctx);
+    *ctx = (*ctx) + 1;
+    return version_str;
+}
+
+static void bl_show_component_version(void) {
+    const char *version_str;
+    const char **ctx = NULL;
+    bflb_verinf_t version = { 0 };
+
+    puts("Version of used components:\r\n");
+    while ((version_str = bl_sys_version(&ctx))) {
+        puts("\tVersion: ");
+        puts(version_str);
+        puts("\r\n");
+    }
+
+    if (bflb_sf_ctrl_get_flash_image_offset(0, 0) <= 0x2000) {
+        puts("\tBoot2 maybe not exist!\r\n");
+    } else {
+        puts("\tVersion: ");
+        bflb_get_boot2_info_from_flash(&version);
+        printf("component_version_boot2: %d.%d.%d\r\n", version.x, version.y, version.z);
+    }
+}
+
+static void bl_show_chipinfo(void) {
+    bflb_efuse_device_info_type device_info;
+    bflb_efuse_get_device_info(&device_info);
+
+    printf("======== chip info ========\r\n");
+    printf("package          %s\r\n", device_info.package_name);
+    printf("flash_info       %s\r\n", device_info.flash_info_name);
+    printf("psram_info       %s\r\n", device_info.psram_info_name);
+    printf("version          A%d\r\n", device_info.version);
+}
+
+static void board_sysinit_services(const void *arg) {
+    uint32_t xtal_value = 0;
+    (void)arg;
 
     /* boot info dump */
     bl_show_log();
@@ -1628,7 +1653,7 @@ static void mn_board_init(void) {
 
     /* flash info dump */
     bl_show_flashinfo();
-    if (ret != 0) {
+    if (board_flash_ret != 0) {
           debugf("flash init fail !!!");
         }
 
@@ -1639,23 +1664,36 @@ static void mn_board_init(void) {
 
     log_start();
 
-#if (defined(CONFIG_LUA) || defined(CONFIG_BFLOG) || defined(CONFIG_FATFS))
+#if (defined(CONFIG_LUA) || defined(CONFIG_BFLB_LOG) || defined(CONFIG_FATFS))
     rtc = bflb_device_get_by_name("rtc");
 #endif
 
     bflb_sec_mutex_init();
+}
 
+SYSINIT(board_services, SI_SUB_DRIVERS, SI_ORDER_THIRD, board_sysinit_services, NULL);
+
+static void board_sysinit_finish(const void *arg) {
+    (void)arg;
     /* unlock */
-    bflb_irq_restore(flag);
+    bflb_irq_restore(board_irq_flags);
 
     debugf("board init done");
     debugf("===========================");
 }
 
+SYSINIT(board_finish, SI_SUB_DRIVERS, SI_ORDER_FOURTH, board_sysinit_finish, NULL);
+
+#ifndef CONFIG_WIFI6
+static void board_sysinit_net(const void *arg) {
+    (void)arg;
+    _tcpip_init(NULL, NULL);
+}
+
+SYSINIT(board_net, SI_SUB_NET, SI_ORDER_FIRST, board_sysinit_net, NULL);
+#endif
 
 void mcu_hw_init(void) {
-  mn_board_init();
-
   debugf("\r\n\r\n" LOGO "        FPGA Companion for BL616\r\n\r\n");
 
   gpio = bflb_device_get_by_name("gpio");
@@ -1703,8 +1741,7 @@ void mcu_hw_init(void) {
   shell_init_with_task(uart0);
 #endif
 
-  tcpip_init(NULL, NULL);
-#if defined(M0S_DOCK)|| defined(TANG_CONSOLE60K)|| defined(TANG_MEGA60K)
+#ifdef CONFIG_WIFI6
   wifi_init();
 #endif
 
@@ -1734,7 +1771,7 @@ void stop_hid(void) {
  }
 
 extern void hid_keyboard_init(uint8_t busid, uintptr_t reg_base);
-extern int bl_sys_reset_por(void);
+extern void bl_sys_reset_system(void);
 
 void mcu_hw_reset(void) {
   debugf("HW reset");
@@ -1749,7 +1786,9 @@ void mcu_hw_reset(void) {
   wdg = bflb_device_get_by_name("watchdog0");
   bflb_wdg_stop(wdg);
   bflb_wdg_init(wdg, &wdg_cfg);
+#ifndef TANG_PRIMER25K 
   bflb_wdg_start(wdg);
+#endif
 
   stop_hid();
   bflb_mtimer_delay_ms(500);
@@ -1757,40 +1796,16 @@ void mcu_hw_reset(void) {
   gpio = bflb_device_get_by_name("gpio");
   bflb_irq_disable(gpio->irq_num);
 
-
   bflb_gpio_deinit(gpio, GPIO_PIN_2); // BL616 CHIP_EN
 
   usbh_deinitialize(0);
 
   bflb_mtimer_delay_ms(20);
-  hid_keyboard_init(0,  usb_dev->reg_base);
 
   HBN_Set_User_Boot_Config(0); //HAL_REBOOT_AS_BOOTPIN
   debugf("deinit done and waiting for WDT POR reset");
 #ifdef TANG_PRIMER25K
-  bflb_mtimer_delay_ms(250);
-  bflb_gpio_deinit(gpio, GPIO_PIN_0);
-  bflb_gpio_deinit(gpio, GPIO_PIN_1);
-  bflb_gpio_deinit(gpio, GPIO_PIN_2);
-  bflb_gpio_deinit(gpio, GPIO_PIN_3);
-
-  bflb_gpio_deinit(gpio, GPIO_PIN_10);
-  bflb_gpio_deinit(gpio, GPIO_PIN_11);
-  bflb_gpio_deinit(gpio, GPIO_PIN_12);
-  bflb_gpio_deinit(gpio, GPIO_PIN_13);
-  bflb_gpio_deinit(gpio, GPIO_PIN_14);
-  bflb_gpio_deinit(gpio, GPIO_PIN_15);
-  bflb_gpio_deinit(gpio, GPIO_PIN_16);
-  bflb_gpio_deinit(gpio, GPIO_PIN_17);
-
-  bflb_gpio_deinit(gpio, GPIO_PIN_20);
-  bflb_gpio_deinit(gpio, GPIO_PIN_21);
-  bflb_gpio_deinit(gpio, GPIO_PIN_22);
-
-  bflb_gpio_deinit(gpio, GPIO_PIN_27);
-  bflb_gpio_deinit(gpio, GPIO_PIN_28);
-  bflb_gpio_deinit(gpio, GPIO_PIN_29);
-  bflb_gpio_deinit(gpio, GPIO_PIN_30);
+  bl_sys_reset_system();
 #endif
 
   while (1) {
@@ -1802,8 +1817,9 @@ void mcu_hw_port_byte(unsigned char byte) {
   debugf("port byte %d", byte);
 }
 
-extern int wifi_mgmr_task_start(void);
+#ifdef CONFIG_WIFI6
 extern int wifi_mgmr_sta_scanlist(void);
+#endif
 
 // the network connection state
 #define NETWORK_STATUS_UNINITIALIZED        (0)
@@ -1949,13 +1965,13 @@ uint8_t mcu_hw_network_status(void)
 #define WIFI_STATE_CONNECTED    3
 
 static int wifi_state = WIFI_STATE_UNKNOWN;
+
+#ifdef CONFIG_WIFI6
 static volatile bool wifi_manager_ready = false;
 static volatile bool wifi_auto_connect_pending = false;
 static bool wifi_auto_connect_started = false;
 
-static char *wifi_ssid = NULL;
-static char *wifi_key = NULL;
-static int s_retry_num = 0;
+static bool wifi_reconnect_enabled = false;
 static QueueHandle_t wifi_event_queue = NULL;
 static uint32_t wifi_reported_ip = 0;
 static void wifi_auto_connect_start_if_ready(void);
@@ -1977,10 +1993,14 @@ static void wifi_auto_connect_task(void *param)
   network_status |= NETWORK_STATUS_WIFI_AUTO;
   debugf("Connecting to WiFi '%s'", ssid);
   if (!mcu_hw_wifi_connect(ssid, key)) {
-    debugf("WiFi auto-connect failed");
-    network_status &= ~NETWORK_STATUS_WIFI_AUTO;
-    wifi_auto_connect_started = false;
-    wifi_auto_connect_start_if_ready();
+    if (wifi_reconnect_enabled) {
+      debugf("WiFi connection pending; SDK will retry in background");
+    } else {
+      debugf("WiFi auto-connect failed");
+      network_status &= ~NETWORK_STATUS_WIFI_AUTO;
+      wifi_auto_connect_started = false;
+      wifi_auto_connect_start_if_ready();
+    }
   }
   vTaskDelete(NULL);
 }
@@ -2022,7 +2042,29 @@ static int wifi_connect_with_network_config(const char *ssid, const char *key)
   params.use_dhcp = network_uses_dhcp();
   params.quick_connect = 1;
 
-  return wifi_mgmr_sta_connect(&params);
+  const wifi_mgmr_sta_reconnect_policy_t policy = {
+    .mode = WIFI_MGMR_STA_RECONNECT_MODE_EXP_BACKOFF,
+    .auth_fail_threshold = WIFI_MGMR_STA_RECONNECT_DEFAULT_AUTH_FAIL_THRESHOLD,
+    .fixed_interval_sec = WIFI_MGMR_STA_RECONNECT_DEFAULT_FIXED_INTERVAL_SEC,
+  };
+  if (wifi_mgmr_sta_reconnect_policy_set(&policy) != 0) {
+    debugf("Failed to configure WiFi reconnect policy");
+    return -1;
+  }
+  if (wifi_mgmr_sta_autoconnect_enable() != 0) {
+    debugf("Failed to enable WiFi automatic reconnection");
+    return -1;
+  }
+
+  int ret = wifi_mgmr_sta_connect(&params);
+  if (ret != 0) {
+    if (wifi_mgmr_sta_autoconnect_disable() != 0)
+      debugf("Failed to disable WiFi automatic reconnection");
+    wifi_reconnect_enabled = false;
+    return ret;
+  }
+  wifi_reconnect_enabled = true;
+  return 0;
 }
 
 void mcu_hw_wifi_auto_connect(void)
@@ -2067,8 +2109,21 @@ static void wifi_lost_ip(void)
   network_status &= ~(NETWORK_STATUS_UP | NETWORK_STATUS_HAS_ADDR |
                       NETWORK_STATUS_TCP_CONNECTED);
   menu_notify_network_disconnected();
-  unsigned char evt = 2;
-  xQueueSendFromISR(wifi_event_queue, &evt, 0);
+}
+
+static void wifi_suspend_reconnect(void)
+{
+  if (!wifi_reconnect_enabled)
+    return;
+
+  if (wifi_mgmr_sta_autoconnect_disable() != 0) {
+    debugf("Failed to suspend WiFi automatic reconnection");
+    return;
+  }
+  wifi_reconnect_enabled = false;
+  wifi_auto_connect_started = false;
+  if (wifi_sta_disconnect() != 0)
+    debugf("Failed to disconnect WiFi while USB Ethernet is active");
 }
 
 static void wifi_ip_monitor(void *arg)
@@ -2076,12 +2131,17 @@ static void wifi_ip_monitor(void *arg)
   (void)arg;
 
   for (;;) {
-    ip4_addr_t ip, gw, mask, dns;
-    wifi_sta_ip4_addr_get(&ip.addr, &mask.addr, &gw.addr, &dns.addr);
-    if (wifi_mgmr_sta_state_get() != 1 || ip4_addr_isany_val(ip)) {
-      wifi_lost_ip();
+    if (active_network_interface == NETWORK_INTERFACE_RTL8152 ||
+        active_network_interface == NETWORK_INTERFACE_ASIX) {
+      wifi_suspend_reconnect();
     } else {
-      wifi_got_ip(&ip, false);
+      ip4_addr_t ip, gw, mask, dns;
+      wifi_sta_ip4_addr_get(&ip.addr, &mask.addr, &gw.addr, &dns.addr);
+      if (wifi_mgmr_sta_state_get() != 1 || ip4_addr_isany_val(ip)) {
+        wifi_lost_ip();
+      } else {
+        wifi_got_ip(&ip, false);
+      }
     }
     vTaskDelay(pdMS_TO_TICKS(500));
   }
@@ -2094,7 +2154,7 @@ void wifi_event_handler(async_input_event_t ev, void *priv)
   switch (code) {
   case CODE_WIFI_ON_INIT_DONE: {
     debugf("[APP] [EVT] %s, CODE_WIFI_ON_INIT_DONE", __func__);
-    wifi_mgmr_task_start();
+    wifi_mgmr_scan_filter_hidden_ssid(0);
   } break;
   case CODE_WIFI_ON_MGMR_DONE: {
     debugf("[APP] [EVT] %s, CODE_WIFI_ON_MGMR_DONE", __func__);
@@ -2149,6 +2209,11 @@ void wifi_event_handler(async_input_event_t ev, void *priv)
   case CODE_WIFI_ON_DISCONNECT: {
     debugf("[APP] [EVT] %s, CODE_WIFI_ON_DISCONNECT", __func__);
     wifi_lost_ip();
+    if (wifi_reconnect_enabled)
+      debugf("WiFi disconnected; SDK will retry in background");
+  } break;
+  case CODE_WIFI_ON_SCAN_DONE_CONNECTING: {
+    debugf("[APP] [EVT] %s, CODE_WIFI_ON_SCAN_DONE_CONNECTING", __func__);
   } break;
   case CODE_WIFI_ON_AP_STARTED: {
     debugf("[APP] [EVT] %s, CODE_WIFI_ON_AP_STARTED", __func__);
@@ -2169,23 +2234,10 @@ void wifi_event_handler(async_input_event_t ev, void *priv)
 
 void wifi_start_firmware_task(void *param)
 {
-    /* network init */
     network_status |= NETWORK_STATUS_TCPIP_INIT | NETWORK_STATUS_WIFI;
     debugf("Starting wifi ...");
 
     sntp_enable_dhcp_servers();
-
-    if (0 != rfparam_init(0, NULL, 0)) {
-      debugf("PHY RF init failed!");
-      return;
-    }
-    debugf("PHY RF init success!");
-
-    async_register_event_filter(EV_WIFI, wifi_event_handler, NULL);
-    wifi_task_create();
-
-    debugf("Starting fhost ...");
-    fhost_init();
 
     vTaskDelete(NULL);
 }
@@ -2194,57 +2246,31 @@ void wifi_start_firmware_task(void *param)
 static void wifi_init(void) {
   wifi_event_queue = xQueueCreate(10, sizeof(char));
 
-  /* Enable wifi irq */
-  extern void interrupt0_handler(void);
-  bflb_irq_attach(WIFI_IRQn, (irq_callback)interrupt0_handler, NULL);
-  bflb_irq_enable(WIFI_IRQn);
+  async_register_event_filter(EV_WIFI, wifi_event_handler, NULL);
 
   xTaskCreate(wifi_start_firmware_task, "wifi init", 1024, NULL, 10, NULL);
   xTaskCreate(wifi_ip_monitor, "wifi ip", 1024, NULL, 10, NULL);
 }
 
-static void wait4event(char code, char code2) {
-  char evt = -1;
-  for (int i = 0;i<10*30;i++) {
-    if (code != evt && code2 != evt) {
-      if(xQueueReceive(wifi_event_queue, &evt, pdMS_TO_TICKS(100))) {
-        debugf("event: %d", evt);
+static void wait4event(char code) {
+  TickType_t start = xTaskGetTickCount();
+  while (xTaskGetTickCount() - start < pdMS_TO_TICKS(30000)) {
+    if (code == 4 &&
+        (active_network_interface == NETWORK_INTERFACE_RTL8152 ||
+         active_network_interface == NETWORK_INTERFACE_ASIX))
+      return;
 
-        switch(evt) {
-        case 1:
-          debugf("  -> scan done");
-          break;
-        case 2:
-          debugf("  -> disconnect");
-          if (s_retry_num < 10) {
-            // connect
-            wifi_connect_with_network_config(wifi_ssid, wifi_key);
-            s_retry_num++;
-            debugf("retry to connect to the AP");
-            if (!(network_status & NETWORK_STATUS_WIFI_AUTO))
-              at_wifi_puts(".");
-          } else {
-            if (!(network_status & NETWORK_STATUS_WIFI_AUTO))
-              at_wifi_puts("\r\nConnection failed!\r\n");
-            debugf("finally failed");
-          }	
-          break;
-        case 3:
-          debugf("  -> connect");
-          break;
-        case 4:
-          debugf("  -> got ip");
-          if (!(network_status & NETWORK_STATUS_WIFI_AUTO))
-            at_wifi_puts("\r\nConnected\r\n");
-          break;	
-        case 5:
-          debugf("  -> init done");
-          break;
-        }
-        vTaskDelay(pdMS_TO_TICKS(100));
-      }
+    /* IP state also covers a recovery whose notification was already consumed. */
+    if (code == 4 && active_network_interface == NETWORK_INTERFACE_WIFI &&
+        wifi_reported_ip != 0 && wifi_mgmr_sta_state_get() == 1)
+      return;
+
+    char evt;
+    if (xQueueReceive(wifi_event_queue, &evt, pdMS_TO_TICKS(100))) {
+      debugf("event: %d", evt);
+      if (evt == code && code != 4)
+        return;
     }
- //   debugf("wait done");
   }
 }
 
@@ -2297,8 +2323,8 @@ void mcu_hw_wifi_scan(void) {
   static wifi_mgmr_scan_params_t config;
   memset(&config, 0, sizeof(wifi_mgmr_scan_params_t));
 
-  /* duration in microseconds for which channel is scanned, default 220000 */
-  config.duration = 220000;
+  /* time per channel in TUs (1 TU = 1024 us), ~220 ms */
+  config.duration = 215;
 
   if (0 != wifi_mgmr_sta_scan(&config)) {
     at_wifi_puts("Scan failed\r\n");
@@ -2306,7 +2332,7 @@ void mcu_hw_wifi_scan(void) {
   }
 
   at_wifi_puts("Scanning...\r\n"); 
-  wait4event(1, 1);
+  wait4event(1);
 
   if (0 != wifi_mgmr_scan_ap_all(NULL, NULL, wifi_scan_item_cb)) {
     at_wifi_puts("Scan all failed\r\n");
@@ -2363,26 +2389,23 @@ bool mcu_hw_wifi_connect(char *ssid, char *key) {
   
   if (!(network_status & NETWORK_STATUS_WIFI_AUTO))
     at_wifi_puts("WiFI: Connecting...");
-  if(wifi_ssid) free(wifi_ssid);
-  if(wifi_key) free(wifi_key);
-
   if (wifi_mgmr_sta_state_get() == 1) {
-    wifi_sta_disconnect();
+    if (wifi_sta_disconnect() != 0) {
+      debugf("Failed to disconnect previous WiFi connection");
+      return false;
+    }
+    wifi_lost_ip();
   }
 
-  // store ssid/key for retry
-  wifi_ssid = strdup(ssid);
-  wifi_key = strdup(key);
-  
-  s_retry_num = 0;
-  if (0 != wifi_connect_with_network_config(wifi_ssid, wifi_key)) {
+  if (0 != wifi_connect_with_network_config(ssid, key)) {
     debugf("\r\nWiFI: STA failed!");
     if (!(network_status & NETWORK_STATUS_WIFI_AUTO))
       at_wifi_puts("\r\nWiFI: Connection failed!\r\n");
     return false;
   } else {
-    wait4event(4, 4);
-    if (wifi_mgmr_sta_state_get() == 1 && (network_status & NETWORK_STATUS_HAS_ADDR)) {
+    wait4event(4);
+    if (active_network_interface == NETWORK_INTERFACE_WIFI &&
+        wifi_mgmr_sta_state_get() == 1 && (network_status & NETWORK_STATUS_HAS_ADDR)) {
       active_network_interface = NETWORK_INTERFACE_WIFI;
       network_status |= NETWORK_STATUS_TCPIP_INIT | NETWORK_STATUS_WIFI | NETWORK_STATUS_UP | NETWORK_STATUS_HAS_ADDR;
       if (!(network_status & NETWORK_STATUS_WIFI_AUTO)) {
@@ -2390,18 +2413,36 @@ bool mcu_hw_wifi_connect(char *ssid, char *key) {
         wifi_info();
       }
     } else {
-      debugf("\r\nWiFI: Connection failed!");
-      if (!(network_status & NETWORK_STATUS_WIFI_AUTO))
-        at_wifi_puts("\r\nWiFI: Connection failed!\r\n");
-      network_status &= ~(NETWORK_STATUS_UP | NETWORK_STATUS_HAS_ADDR | NETWORK_STATUS_TCP_CONNECTED);
-      if (active_network_interface == NETWORK_INTERFACE_WIFI)
-        active_network_interface = NETWORK_INTERFACE_NONE;
-
+      if (wifi_reconnect_enabled) {
+        debugf("WiFi connection timed out; SDK will retry in background");
+        if (!(network_status & NETWORK_STATUS_WIFI_AUTO))
+          at_wifi_puts("\r\nWiFI: Connection timed out; retrying in background\r\n");
+      } else {
+        debugf("WiFi connection interrupted");
+        if (!(network_status & NETWORK_STATUS_WIFI_AUTO))
+          at_wifi_puts("\r\nWiFI: Connection interrupted\r\n");
+      }
       return false;
       }
     }
   return true;
 }
+
+#else
+void mcu_hw_wifi_scan(void) {
+  at_wifi_puts("WiFi not available\r\n");
+}
+
+bool mcu_hw_wifi_connect(char *ssid, char *key) {
+  (void)ssid;
+  (void)key;
+  at_wifi_puts("WiFi not available\r\n");
+  return false;
+}
+
+void mcu_hw_wifi_auto_connect(void) {
+}
+#endif
 
 static bool network_available(void) {
   // Require TCP/IP init and either a link-up indication or a valid IP address.
@@ -2551,18 +2592,9 @@ bool mcu_hw_tcp_data(unsigned char byte) {
   return false;  // data has not been processed (we are not connected)
 }
 
+/* The SDK SYSINIT already starts the FreeRTOS scheduler before main() runs,
+   so there is nothing left to start here. */
 void mcu_hw_main_loop(void) {
-  /* Start the tasks and timer running. */  
-  vTaskStartScheduler();
-  
-  /* If all is well, the scheduler will now be running, and the following
-     line will never be reached.  If the following line does execute, then
-     there was insufficient FreeRTOS heap memory available for the Idle and/or
-     timer tasks to be created.  See the memory management section on the
-     FreeRTOS web site for more details on the FreeRTOS heap
-     http://www.freertos.org/a00111.html. */
-
-  for( ;; );
 }
 
 /* ========================================================================= */
@@ -2997,11 +3029,16 @@ void mcu_hw_fpga_resume_spi(void) {
 }
 void mcu_hw_jtag_toggleClk(uint32_t clk_len)
 {
+  // the output register still holds the last bit of the previous bitstream, with TMS
+  // high. TMS goes low first, so the clocks stay in RUN-TEST/IDLE (an SRAM erase needs
+  // them there), and TCK comes from the board's pin.
+  uint32_t idle = *reg_gpio0_31 & ~((1u << JTAG_TMS_BIT) | (1u << JTAG_TCK_BIT));
+  *reg_gpio0_31 = idle;
   mcu_hw_jtag_enter_gpio_out_mode();
 
   for (uint32_t i = 0; i < clk_len; i++) {
-    *reg_gpio0_31 = *reg_gpio0_31 & (0xffffffff ^ (1 << 10)); // TCK=0
-    *reg_gpio0_31 = *reg_gpio0_31 | (1 << 10); // TCK=1
+    *reg_gpio0_31 = idle;                         // TCK=0
+    *reg_gpio0_31 = idle | (1u << JTAG_TCK_BIT);  // TCK=1
   }
 
   mcu_hw_jtag_exit_gpio_out_mode();
@@ -3015,17 +3052,22 @@ static bool usb_msc_mounted = false;
 
 // bouffalo sdk does not expect sd card _and_ usbh msc to be enabled at the same time
 extern void fatfs_usbh_driver_register(struct usbh_msc *msc_class);
+extern void fatfs_usbh_driver_unregister(struct usbh_msc *msc_class);
+
+#define USBH_MSC_READY_TIMEOUT_MS 5000
+#define USBH_MSC_READY_RETRY_MS   250
 
 static void usbh_msc_thread(void *arg)
 {
-  int ret;
+  int ret = -1;
   struct usbh_msc *msc_class = (struct usbh_msc *)arg;
 
-  while ((msc_class = (struct usbh_msc *)usbh_find_class_instance("/dev/sda")) == NULL) {
-      goto delete;
+  for (uint32_t start = bflb_mtimer_get_time_ms();
+       msc_class->hport->connected && bflb_mtimer_get_time_ms() - start < USBH_MSC_READY_TIMEOUT_MS;
+       vTaskDelay(pdMS_TO_TICKS(USBH_MSC_READY_RETRY_MS))) {
+    ret = usbh_msc_scsi_init(msc_class);
+    if (ret == 0) break;
   }
-
-  ret = usbh_msc_scsi_init(msc_class);
   if (ret < 0) {
       sdc_debugf("scsi_init error,ret:%d", ret);
       goto delete;
@@ -3083,6 +3125,7 @@ void vApplicationMallocFailedHook(void)
 
 void usbh_msc_stop(struct usbh_msc *msc_class)
 {
+  fatfs_usbh_driver_unregister(msc_class);
   menu_notify(MENU_EVENT_USB_UMOUNTED);
   usb_msc_mounted = false;
 }
@@ -3151,7 +3194,7 @@ void mcu_hw_upload_core(char *name) {
   } else {
       f_mount(NULL, "/usb", 1);
       start = bflb_mtimer_get_time_ms();
-      while ((res = f_mount(&fs, "/usb", 1)) != FR_OK && bflb_mtimer_get_time_ms() - start < 1000)
+      while ((res = f_mount(&fs, "/usb", 1)) != FR_OK && bflb_mtimer_get_time_ms() - start < USBH_MSC_READY_TIMEOUT_MS)
         bflb_mtimer_delay_ms(100);
       if (res != FR_OK) {
           debugf("failed to mount USB drive");
@@ -3288,9 +3331,9 @@ void usbh_lwip_eth_input_common(struct netif *netif, uint8_t *buf, uint32_t len)
     }
 }
 
-static void dhcp_timeout(void *arg)
+static void dhcp_timeout(TimerHandle_t xTimer)
 {
-    struct netif *netif = (struct netif *)arg;
+    struct netif *netif = (struct netif *)pvTimerGetTimerID(xTimer);
     struct dhcp *dhcp;
     if (netif_is_up(netif)) {
 
@@ -3619,17 +3662,17 @@ void usbh_asix_stop(struct usbh_asix *asix_class)
 //   17 | -        | -           | -             | -             | -            | ModeSel  | -
 //   18 | -        | -           | -             | -             | -            | -        | -
 //   19 | -        | -           | -             | -             | -            | -        | -
-//   20 | TDO      | UART RX     | UART RX       | -             | LED6         | I2C INT  | LED6
+//   20 | TDO      | UART RX     | UART RX       | -             | LED6         | UART RX  | LED6
 //   21 | UART TX  | SDA         | SDA           | USB-C SBU1    | -            | I2C SDA  | -
-//   22 | UART RX  | SCL         | SCL           | UART RX       | UART RX      | UART RX  | UART RX
+//   22 | UART RX  | SCL         | SCL           | UART RX       | UART RX      | UART TX  | UART RX
 //   23 | -        | -           | -             | -             | -            | -        | -
 //   24 | -        | -           | -             | -             | -            | -        | -
 //   25 | -        | -           | -             | -             | -            | -        | -
 //   26 | -        | -           | -             | -             | -            | -        | -
 //   27 | LED1     | -           | MOSI          | SPI IRQn      | SDA          | SPI IRQn | -
 //   28 | LED2     | -           | -             | JTAGSEL       | UART TX      | JTAGSEL  | -
-//   29 | -        | -           | -             | DDC DAT       | -            | -        | -
-//   30 | -        | -           | MISO          | UART TX       | -            | UART TX  | -
+//   29 | -        | -           | -             | DDC DAT       | -            | SDA PLL  | -
+//   30 | -        | -           | MISO          | UART TX       | -            | SCL PLL  | -
 //
 // Notes:
 // - GPIO 13 (NANO20K) and GPIO 10/11/27 (Tang boards) are the default UART pins

@@ -1,161 +1,17 @@
 #include "ps2helper.h"
-#include <stdint.h>
-#include <string.h>
-#include "spi.h"
 #include "mcu_hw.h"
-#include "debug.h"
 
-static uint16_t hid_to_ps2_set2(uint8_t hid);
+enum {
+  PS2_NONE = 0,
+  PS2_E0 = 0x0100,
+  PS2_SPECIAL_PRINT = 0xfffe,
+  PS2_SPECIAL_PAUSE = 0xffff
+};
 
-/**
- * Send a PS/2 Set‑2 MAKE (key‑press) sequence for a given HID usage code.
- *
- * This function translates a USB HID keyboard usage code into the
- * corresponding PS/2 Set‑2 make sequence and transmits it over SPI to the
- * FPGA.
- *
- * Rules:
- *  - If `mod` is non‑zero, the key is treated as a modifier:
- *        • HID code is offset by +0x68 for the SPI FPGA companion protocol
- *        • PS/2 code is taken from hid_modbit_to_ps2[]
- *  - Otherwise, hid_to_ps2_set2() is used for lookup.
- *
- * @param byte  HID usage code (0–255)
- * @param mod   Non‑zero if this is a modifier key, zero otherwise
- */
-void kbd_tx_hid_ps2_make(uint8_t byte, uint8_t mod)
+/* Convert the SPI key code to a PS/2 Set 2 make code. */
+static uint16_t key_to_ps2_set2(uint8_t key)
 {
-    uint16_t sc;
-
-    mcu_hw_spi_begin();
-    mcu_hw_spi_tx_u08(SPI_TARGET_HID);
-    mcu_hw_spi_tx_u08(SPI_HID_KEYBOARD);
-    if (mod != 0) { 
-        mcu_hw_spi_tx_u08(byte+0x68);
-        mcu_hw_spi_tx_u08(byte); // dummy fill byte
-        sc = hid_modbit_to_ps2[byte];
-      }
-    else {
-        mcu_hw_spi_tx_u08(byte);
-        mcu_hw_spi_tx_u08(byte); // full USB keyboard character set
-        sc = hid_to_ps2_set2(byte);
-      }
-
-    if(sc == PS2_NONE) { 
-        mcu_hw_spi_end(); 
-        return; 
-    }
-
-    if(sc == PS2_SPECIAL_PRINT) {
-        /* PrintScreen make: E0 12 E0 7C */
-        mcu_hw_spi_tx_u08(0xE0);
-        mcu_hw_spi_tx_u08(0x12);
-        mcu_hw_spi_tx_u08(0xE0);
-        mcu_hw_spi_tx_u08(0x7C);
-        mcu_hw_spi_end();
-        return;
-    }
-
-    if(sc == PS2_SPECIAL_PAUSE) {
-        /* Pause make */
-        mcu_hw_spi_tx_u08(0xE1); 
-        mcu_hw_spi_tx_u08(0x14); 
-        mcu_hw_spi_tx_u08(0x77);
-        mcu_hw_spi_tx_u08(0xE1); 
-        mcu_hw_spi_tx_u08(0xF0); 
-        mcu_hw_spi_tx_u08(0x14);
-        mcu_hw_spi_tx_u08(0xF0); 
-        mcu_hw_spi_tx_u08(0x77);
-        mcu_hw_spi_end();
-        return;
-    }
-
-    if(sc & PS2_E0) { 
-        mcu_hw_spi_tx_u08(0xE0);
-        }
-
-    mcu_hw_spi_tx_u08((uint8_t)(sc & 0xFF));
-    mcu_hw_spi_end();
-}
-
-/**
- * Send a PS/2 Set‑2 BREAK (key‑release) sequence for a given HID usage code.
- *
- * This function translates a USB HID keyboard usage code into the
- * corresponding PS/2 Set‑2 break sequence and transmits it over SPI to the
- * FPGA.
- *
- * Rules:
- *  - If `mod` is non‑zero, the key is treated as a modifier:
- *        • HID code is offset by +0x68 for the SPI companion protocol
- *        • The transmitted SPI byte is (0x80 | (byte + 0x68))
- *        • PS/2 code is taken from hid_modbit_to_ps2[]
- *  - Otherwise:
- *        • The transmitted SPI byte is (0x80 | byte)
- *        • PS/2 code is obtained via hid_to_ps2_set2()
- *
- * @param byte  HID usage code (0–255)
- * @param mod   Non‑zero if this is a modifier key, zero otherwise
- */
-void kbd_tx_hid_ps2_break(uint8_t byte, uint8_t mod)
-{
-    uint16_t sc;
-
-    mcu_hw_spi_begin();
-    mcu_hw_spi_tx_u08(SPI_TARGET_HID);
-    mcu_hw_spi_tx_u08(SPI_HID_KEYBOARD);
-    if (mod != 0) {
-        mcu_hw_spi_tx_u08(0x80 | (byte+0x68));
-        mcu_hw_spi_tx_u08(byte); // dummy fill byte
-        sc = hid_modbit_to_ps2[byte];
-    }
-    else {
-        mcu_hw_spi_tx_u08(0x80 | byte);
-        mcu_hw_spi_tx_u08(byte); // full USB keyboard character set
-        sc = hid_to_ps2_set2(byte);
-    }
-
-    if(sc == PS2_NONE) { 
-        mcu_hw_spi_end();
-        return; 
-    }
-
-    if(sc == PS2_SPECIAL_PRINT) {
-        /* PrintScreen break */
-        mcu_hw_spi_tx_u08(0xE0); 
-        mcu_hw_spi_tx_u08(0xF0); 
-        mcu_hw_spi_tx_u08(0x7C);
-        mcu_hw_spi_tx_u08(0xE0); 
-        mcu_hw_spi_tx_u08(0xF0); 
-        mcu_hw_spi_tx_u08(0x12);
-        mcu_hw_spi_end();
-        return;
-    }
-
-    if(sc == PS2_SPECIAL_PAUSE) {
-        /* Pause has no break */
-        mcu_hw_spi_end();
-        return;
-    }
-
-    if(sc & PS2_E0) {
-        mcu_hw_spi_tx_u08(0xE0);
-        }
-
-    mcu_hw_spi_tx_u08(0xF0);
-    mcu_hw_spi_tx_u08((uint8_t)(sc & 0xFF));
-    mcu_hw_spi_end();
-}
-
-
-/* HID(Usage Page 0x07) -> PS/2 Set 2 MAKE scancode.
-   Returns:
-     0      : unmapped/unsupported
-     PS2_E0 | xx : extended
-     PS2_SPECIAL_* for PrintScreen/Pause */
-static uint16_t hid_to_ps2_set2(uint8_t hid)
-{
-  switch(hid) {
+  switch(key) {
     /* Letters */
     case 0x04: return 0x1C; case 0x05: return 0x32; case 0x06: return 0x21; case 0x07: return 0x23;
     case 0x08: return 0x24; case 0x09: return 0x2B; case 0x0A: return 0x34; case 0x0B: return 0x33;
@@ -184,6 +40,7 @@ static uint16_t hid_to_ps2_set2(uint8_t hid)
     case 0x2F: return 0x54; /* [ */
     case 0x30: return 0x5B; /* ] */
     case 0x31: return 0x5D; /* \ (US) */
+    case 0x32: return 0x5D; /* Non-US # and ~ */
     case 0x33: return 0x4C; /* ; */
     case 0x34: return 0x52; /* ' */
     case 0x35: return 0x0E; /* ` */
@@ -240,6 +97,51 @@ static uint16_t hid_to_ps2_set2(uint8_t hid)
     /* Application/Menu key (E0) */
     case 0x65: return PS2_E0 | 0x2F;
 
+    /* Modifier codes used by kbd_tx */
+    case 0x68: return 0x14;          /* Left Ctrl */
+    case 0x69: return 0x12;          /* Left Shift */
+    case 0x6A: return 0x11;          /* Left Alt */
+    case 0x6B: return PS2_E0 | 0x1F; /* Left GUI */
+    case 0x6C: return PS2_E0 | 0x14; /* Right Ctrl */
+    case 0x6D: return 0x59;          /* Right Shift */
+    case 0x6E: return PS2_E0 | 0x11; /* Right Alt */
+    case 0x6F: return PS2_E0 | 0x27; /* Right GUI */
+
     default:   return PS2_NONE;
+  }
+}
+
+void ps2_send_scancode(uint8_t event)
+{
+  static const uint8_t print_make[] = {0xe0, 0x12, 0xe0, 0x7c};
+  static const uint8_t print_break[] = {0xe0, 0xf0, 0x7c, 0xe0, 0xf0, 0x12};
+  static const uint8_t pause_make[] = {0xe1, 0x14, 0x77, 0xe1, 0xf0, 0x14, 0xf0, 0x77};
+  bool pressed = !(event & 0x80);
+  uint16_t scancode = key_to_ps2_set2(event & 0x7f);
+
+  switch (scancode) {
+    case PS2_NONE:
+      return;
+    case PS2_SPECIAL_PRINT:
+      if (pressed) {
+        for (unsigned int i = 0; i < sizeof(print_make); i++)
+          mcu_hw_spi_tx_u08(print_make[i]);
+      } else {
+        for (unsigned int i = 0; i < sizeof(print_break); i++)
+          mcu_hw_spi_tx_u08(print_break[i]);
+      }
+      return;
+    case PS2_SPECIAL_PAUSE:
+      if (pressed) {
+        for (unsigned int i = 0; i < sizeof(pause_make); i++)
+          mcu_hw_spi_tx_u08(pause_make[i]);
+      }
+      return;
+    default:
+      if (scancode & PS2_E0)
+        mcu_hw_spi_tx_u08(0xe0);
+      if (!pressed)
+        mcu_hw_spi_tx_u08(0xf0);
+      mcu_hw_spi_tx_u08((uint8_t)scancode);
   }
 }

@@ -1,0 +1,174 @@
+name: Build FPGA Companion
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['**']
+  pull_request:
+  release:
+    types: [published]
+
+jobs:
+  build:
+    name: Build ${{ matrix.board }} firmware
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    # Grant this repository Read under Manage Actions access on both GHCR packages.
+    container:
+      image: ghcr.io/mistle-dev/fpga-companion-builder-${{ matrix.family }}:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ matrix.source }}
+    env:
+      TARGET_BOARD: ${{ matrix.board }}
+      FIRMWARE_FILE: ${{ format('fpga_companion_{0}.{1}', matrix.board, matrix.family == 'bl616' && 'bin' || 'uf2') }}
+      FLASH_CONFIG: ${{ matrix.board == 'm0sdock' && 'flash_m0sdock_cfg.ini' || format('flash_{0}.ini', matrix.board) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { board: m0sdock,       family: bl616,  source: src/bl616, partner: '' }
+          - { board: nano20k,       family: bl616,  source: src/bl616, partner: tang_debugger_nano20k_tangdbg-v1.0_full.bin }
+          - { board: nano20k_v3923, family: bl616,  source: src/bl616, partner: '' }
+          - { board: console60k,    family: bl616,  source: src/bl616, partner: bl616_fpga_partner_Console.bin }
+          - { board: mega60k,       family: bl616,  source: src/bl616, partner: tang_debugger_neodock_tangdbg-v1.0_full.bin }
+          - { board: mega138kpro,   family: bl616,  source: src/bl616, partner: tang_debugger_mega138kpro_tangdbg-v1.0_full.bin }
+          - { board: primer25k,     family: bl616,  source: src/bl616, partner: tang_debugger_primer25k_tangdbg-v1.0_full.bin }
+          - { board: PICO,          family: rp2xxx, source: src/rp2040 }
+          - { board: PICO2,         family: rp2xxx, source: src/rp2040 }
+          - { board: WS2040ZERO,    family: rp2xxx, source: src/rp2040 }
+          - { board: SH20KLITE,     family: rp2xxx, source: src/rp2040 }
+          - { board: DEV20K,        family: rp2xxx, source: src/rp2040 }
+          - { board: MSP20K,        family: rp2xxx, source: src/rp2040 }
+          - { board: MSP2_20K,      family: rp2xxx, source: src/rp2040 }
+          - { board: DEV25K,        family: rp2xxx, source: src/rp2040 }
+          - { board: MINI20K,       family: rp2xxx, source: src/rp2040 }
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Trust the mounted checkout for firmware versioning
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Build BL616 firmware and prepare flashing files
+        if: matrix.family == 'bl616'
+        run: ./buildall.sh "$TARGET_BOARD"
+
+      - name: Build RP2040 or RP2350 firmware
+        if: matrix.family == 'rp2xxx'
+        run: |
+          cmake -S . -B build -G Ninja -DBOARD="$TARGET_BOARD"
+          cmake --build build
+          mkdir -p buildall
+          cp build/fpga_companion.uf2 "buildall/$FIRMWARE_FILE"
+
+      # For unarchived uploads, match the file basename so overwrite works on reruns.
+      - name: Upload firmware
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.FIRMWARE_FILE }}
+          path: ${{ matrix.source }}/buildall/${{ env.FIRMWARE_FILE }}
+          archive: false
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Upload BL616 flash configuration
+        if: matrix.family == 'bl616'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.FLASH_CONFIG }}
+          path: ${{ matrix.source }}/buildall/${{ env.FLASH_CONFIG }}
+          archive: false
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Upload BL616 partner binary
+        if: matrix.family == 'bl616' && matrix.partner != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.partner }}
+          path: ${{ matrix.source }}/buildall/${{ matrix.partner }}
+          archive: false
+          if-no-files-found: error
+          overwrite: true
+
+  comment-artifacts:
+    needs: build
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      pull-requests: write
+    concurrency:
+      group: firmware-comment-${{ github.event.pull_request.number }}
+
+    steps:
+      - name: Create or update firmware comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          pr="repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER"
+          current_head=$(gh api "$pr" --jq '.head.sha')
+          if [[ "$current_head" != "$PR_HEAD_SHA" ]]; then
+            exit 0
+          fi
+
+          marker='<!-- fpga-companion:firmware-artifacts -->'
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          {
+            printf '%s\n\n### Firmware downloads\n\n[Build run](%s)\n\n' "$marker" "$run_url"
+            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" |
+              jq -sr --arg base "$run_url/artifacts" '
+                [.[].artifacts[] | select(.expired == false)] | sort_by(.name)[] |
+                "- [\(.name)](\($base)/\(.id))"
+              '
+          } > artifact-links.md
+
+          comments="repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments"
+          comment_id=$(gh api --paginate "$comments?per_page=100" |
+            jq -sr --arg marker "$marker" '
+              first(.[][] | select(
+                .user.login == "github-actions[bot]" and
+                (.body | startswith($marker))
+              ) | .id)
+            ')
+
+          if [[ -n "$comment_id" ]]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$comment_id" \
+              -F body=@artifact-links.md >/dev/null
+          else
+            gh api --method POST "$comments" -F body=@artifact-links.md >/dev/null
+          fi
+
+  attach-to-release:
+    needs: build
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download firmware and flashing files
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Attach firmware and flashing files to the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload --clobber -- "$TAG" artifacts/*
