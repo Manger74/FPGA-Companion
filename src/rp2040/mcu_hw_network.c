@@ -28,6 +28,9 @@ extern CFG_TUH_MEM_SECTION struct {
 #include "../mcu_hw.h"
 #include "../at_wifi.h"
 #include "asix_host.h"
+#ifdef ENABLE_NANOPORT
+#include "../nanoport.h"
+#endif
 #include "../menu.h"
 #include "../inifile.h"
 #include "../sysctrl.h"
@@ -368,6 +371,7 @@ void mcu_hw_asix_start(void) {
 #define ESP_CMD_SCAN           0x03
 #define ESP_CMD_CONNECT        0x04
 #define ESP_CMD_DISCONNECT     0x05
+#define ESP_CMD_GET_STATS      0x07
 #define ESP_CMD_SET_BAUD       0x08   // esp_wifi 0.2+
 
 #define ESP_ST_OK              0x00
@@ -387,7 +391,17 @@ void mcu_hw_asix_start(void) {
 
 // ---- local setup ----
 #define ESP_CMD_ARGS_MAX       (1 + 1 + 32 + 1 + 64)   // CONNECT: flags, ssid, pass
-#define ESP_TX_STREAM_SIZE     4096   // SLIP encoded frames waiting for the USB task
+// SLIP encoded frames waiting for the USB task. 4k only held two full size
+// frames: a TCP upload (e.g. from the Amiga via nanoport) lost most of its
+// burst and stalled. The RP2350 keeps a larger one outside the FreeRTOS heap.
+#if PICO_RP2350
+#define ESP_TX_STREAM_SIZE     16384
+#define ESP_TX_STREAM_STATIC
+#else
+#define ESP_TX_STREAM_SIZE     4096
+#endif
+// lwIP output waits this long for room before it drops a frame
+#define ESP_TX_WAIT_MS         100
 #define ESP_EVT_QUEUE_LEN      8
 
 // requests to the esp_wifi task, besides the ESP_EVT_* events of the ESP32
@@ -411,6 +425,10 @@ static struct {
   volatile uint8_t reset_state;  // ESP32 reset via DTR/RTS, run by the USB task
   TickType_t reset_tick;
   volatile uint32_t link_ups;    // number of LINK_UP events
+
+  // diagnostic counters of this side, printed every 5s (esp_stats_print)
+  volatile uint32_t st_rx_eth, st_rx_crc, st_rx_slip, st_rx_nopbuf, st_rx_qfull;
+  volatile uint32_t st_tx_eth, st_tx_drop, st_tx_wait, st_tx_xfer_fail;
   uint32_t baud;                 // current rate of the link
   uint32_t target_baud;          // [esp] esp_baud, 0 = keep the default
   volatile uint32_t baud_req;    // rate change of this side, run by the USB task
@@ -519,6 +537,7 @@ static bool esp_send(uint8_t type, const uint8_t *hdr, uint16_t hlen, struct pbu
   esp_tx_frame(&s, type, hdr, hlen, p);
 
   // tx_mutex keeps other writers out, and the USB task only makes room
+  if(xStreamBufferSpacesAvailable(esp.tx_stream) < s.len) esp.st_tx_wait++;
   while(xStreamBufferSpacesAvailable(esp.tx_stream) < s.len) {
     if(esp.idx < 0 || xTaskGetTickCount() - start >= wait) {
       xSemaphoreGive(esp.tx_mutex);
@@ -542,9 +561,14 @@ static err_t esp_netif_output(struct netif *netif, struct pbuf *p) {
   if(!netif_is_link_up(netif))
     return ERR_OK;
 
-  // never block lwip: drop the frame if the link is congested, like any
-  // NIC does. TCP will resend it
-  esp_send(ESP_FT_ETH, NULL, 0, p, 0);
+  // Wait a little for room: the USB task drains the stream at the UART rate
+  // without the core lock, so this only throttles the sender (lwIP or the
+  // nanoport bridge) to the link speed. Dropping at once made every TCP
+  // upload burst lose frames. Only if the link stays congested the frame
+  // is dropped, like on any NIC, and TCP resends it.
+  esp.st_tx_eth++;
+  if(!esp_send(ESP_FT_ETH, NULL, 0, p, pdMS_TO_TICKS(ESP_TX_WAIT_MS)))
+    esp.st_tx_drop++;
   return ERR_OK;
 }
 
@@ -564,11 +588,21 @@ static err_t esp_netif_init(struct netif *netif) {
 
 /* ----------------------------- USB task -------------------------------- */
 
+// Runs in the tcpip thread with the core lock held. The netif may have been
+// removed since the frame was queued: esp_detach() clears esp.registered
+// before it takes the lock to remove it.
+static void esp_rx_input(void *ctx) {
+  struct pbuf *pb = ctx;
+  // netif.input may be hooked by the nanoport bridge (np_netif_input)
+  if(!esp.registered || esp.netif.input(pb, &esp.netif) != ERR_OK)
+    pbuf_free(pb);
+}
+
 static void esp_rx_frame(const uint8_t *f, uint16_t len) {
   uint16_t crc = 0xffff;
   for(int i=0;i<len-2;i++) crc = esp_crc16(crc, f[i]);
   if(crc != ((f[len-2] << 8) | f[len-1]))
-    return;     // corrupted, or e.g. the ESP32 boot ROM text
+  { esp.st_rx_crc++; return; }   // corrupted, or e.g. the ESP32 boot ROM text
   esp.last_rx = xTaskGetTickCount();
 
   const uint8_t *p = f + 1;
@@ -580,10 +614,20 @@ static void esp_rx_frame(const uint8_t *f, uint16_t len) {
       struct pbuf *pb = pbuf_alloc(PBUF_RAW, plen, PBUF_POOL);
       if(pb) {
         pbuf_take(pb, p, plen);
-        // netif.input is tcpip_input(), which is safe from any task
-        if(esp.netif.input(pb, &esp.netif) != ERR_OK)
+        // Don't process the frame here: LWIP_TCPIP_CORE_LOCKING_INPUT would
+        // run all of lwIP (and the nanoport bridge hooked into netif.input)
+        // inside the USB task, the task with the highest priority. Whenever
+        // it then waits for the core lock or the nanoport queue, keyboard,
+        // mouse and the ESP32 link stop as well. The tcpip thread handles
+        // the frame like the cyw43 frames, below the nanoport task. If its
+        // queue is full, the frame is dropped like on any congested NIC.
+        esp.st_rx_eth++;
+        if(tcpip_try_callback(esp_rx_input, pb) != ERR_OK) {
+          esp.st_rx_qfull++;
           pbuf_free(pb);
-      }
+        }
+      } else
+        esp.st_rx_nopbuf++;
     }
     break;
 
@@ -628,13 +672,13 @@ static void esp_rx_byte(uint8_t b) {
     esp.rx_esc = false;
     if(b == ESP_SLIP_ESC_END)      b = ESP_SLIP_END;
     else if(b == ESP_SLIP_ESC_ESC) b = ESP_SLIP_ESC;
-    else { esp.rx_bad = true; return; }
+    else { esp.rx_bad = true; esp.st_rx_slip++; return; }
   } else if(b == ESP_SLIP_ESC) {
     esp.rx_esc = true;
     return;
   }
 
-  if(esp.rx_len >= ESP_FRAME_MAX) { esp.rx_bad = true; return; }
+  if(esp.rx_len >= ESP_FRAME_MAX) { esp.rx_bad = true; esp.st_rx_slip++; return; }
   esp.rx_buf[esp.rx_len++] = b;
 }
 
@@ -675,6 +719,63 @@ static void esp_reset_poll(uint8_t idx) {
   }
 }
 
+// Bulk OUT endpoint of the adapter, found in its configuration descriptor.
+// TinyUSB's CDC host moves one wMaxPacketSize (64 byte) packet per transfer
+// and each of them needs a round trip through tuh_task, which often misses
+// the next 1ms frame: that capped the link towards the ESP32 at ~20 kB/s and
+// throttled every upload. Data towards the ESP32 therefore goes out in own
+// multi packet transfers of up to ESP_XFER_SIZE bytes (tuh_edpt_xfer()), one
+// in flight, and PIO-USB moves one packet in every frame by itself. Without
+// an endpoint (descriptor not readable) the CDC FIFO is used as before.
+// RP2350 only (CFG_TUH_API_EDPT_XFER in tusb_config.h): the RP2040 build
+// is at its RAM limit and keeps the CDC writes.
+#define ESP_XFER_SIZE 2048
+static struct {
+  volatile uint8_t daddr, ep_out;   // ep_out 0: not known, use tuh_cdc_write()
+  volatile bool busy;
+  uint16_t ep_size;
+} esp_bulk;
+#if CFG_TUH_API_EDPT_XFER
+CFG_TUH_MEM_SECTION static struct {
+  TUH_EPBUF_DEF(cfg, 256);
+  TUH_EPBUF_DEF(tx, ESP_XFER_SIZE);
+} esp_epbuf;
+
+static void esp_xfer_done(tuh_xfer_t *xfer) {
+  if(xfer->result != XFER_RESULT_SUCCESS)
+    usb_debugf("ESP: bulk out failed (%d)", xfer->result);
+  esp_bulk.busy = false;
+}
+
+// the first bulk OUT endpoint of the CDC interface or the one following it
+// (CDC-ACM data interface); vendor chips (CH34x, CP210x, FTDI) have only one
+static void esp_cfg_done(tuh_xfer_t *xfer) {
+  uint8_t itf = (uint8_t)xfer->user_data;
+  if(xfer->result != XFER_RESULT_SUCCESS || esp.idx < 0) {
+    usb_debugf("ESP: no configuration descriptor, using CDC writes");
+    return;
+  }
+  const uint8_t *d = esp_epbuf.cfg, *end = d + xfer->actual_len;
+  int cur_itf = -1;
+  while(d + 2 <= end && d[0] >= 2 && d + d[0] <= end) {
+    if(d[1] == TUSB_DESC_INTERFACE && d[0] >= 3)
+      cur_itf = d[2];
+    else if(d[1] == TUSB_DESC_ENDPOINT && d[0] >= 7 &&
+       (cur_itf == itf || cur_itf == itf + 1) &&
+       !(d[2] & TUSB_DIR_IN_MASK) && (d[3] & 3) == TUSB_XFER_BULK) {
+      esp_bulk.ep_size = d[4] | (d[5] << 8);
+      esp_bulk.daddr = xfer->daddr;
+      esp_bulk.ep_out = d[2];
+      usb_debugf("ESP: bulk out endpoint %02x, wMaxPacketSize %u, %u byte transfers",
+                 d[2], esp_bulk.ep_size, ESP_XFER_SIZE);
+      return;
+    }
+    d += d[0];
+  }
+  usb_debugf("ESP: no bulk out endpoint found, using CDC writes");
+}
+#endif // CFG_TUH_API_EDPT_XFER
+
 // called frequently from the USB task
 void mcu_hw_esp_wifi_poll(void) {
   int8_t idx = esp.idx;
@@ -687,6 +788,27 @@ void mcu_hw_esp_wifi_poll(void) {
     esp.baud_req = 0;
 
   if(xStreamBufferIsEmpty(esp.tx_stream)) return;
+
+#if CFG_TUH_API_EDPT_XFER
+  if(esp_bulk.ep_out) {
+    if(esp_bulk.busy) return;
+    size_t n = xStreamBufferReceive(esp.tx_stream, esp_epbuf.tx, ESP_XFER_SIZE, 0);
+    if(!n) return;
+    tuh_xfer_t xfer = {
+      .daddr = esp_bulk.daddr, .ep_addr = esp_bulk.ep_out,
+      .buflen = n, .buffer = esp_epbuf.tx,
+      .complete_cb = esp_xfer_done, .user_data = 0
+    };
+    esp_bulk.busy = true;
+    if(!tuh_edpt_xfer(&xfer)) {
+      // e.g. the endpoint is still busy with a CDC transfer: the SLIP data
+      // is lost, the ESP32 drops the broken frame and TCP resends it
+      esp_bulk.busy = false;
+      esp.st_tx_xfer_fail++;
+    }
+    return;
+  }
+#endif
 
   uint32_t avail = tuh_cdc_write_available(idx);
   bool written = false;
@@ -999,7 +1121,39 @@ static void esp_autoconnect(void) {
     debugf("ESP: connect failed");
 }
 
+// Diagnostics, every 5s on the debug console (also via telnet) if [esp]
+// stats=1 is set in config.ini: the
+// counters of this side, of the ESP32 (GET_STATS) and of the nanoport bridge
+static void esp_stats_print(void) {
+  uint8_t st[32];
+  uint16_t len = 0;
+  int r = esp_command(ESP_CMD_GET_STATS, NULL, 0, st, sizeof(st), &len, 1000);
+
+  debugf("ESPSTAT host: rx_eth %lu crc %lu slip %lu nopbuf %lu qfull %lu | tx_eth %lu wait %lu drop %lu",
+         (unsigned long)esp.st_rx_eth, (unsigned long)esp.st_rx_crc, (unsigned long)esp.st_rx_slip,
+         (unsigned long)esp.st_rx_nopbuf, (unsigned long)esp.st_rx_qfull,
+         (unsigned long)esp.st_tx_eth, (unsigned long)esp.st_tx_wait, (unsigned long)esp.st_tx_drop);
+  if(r == ESP_ST_OK && len >= 28) {
+    uint32_t v[7];
+    for(int i=0;i<7;i++)
+      v[i] = st[4*i] | (st[4*i+1] << 8) | (st[4*i+2] << 16) | ((uint32_t)st[4*i+3] << 24);
+    debugf("ESPSTAT esp32: eth_to_wifi %lu wifi_to_eth %lu drop_to_wifi %lu drop_to_host %lu rx_crc %lu rx_slip %lu rx_uart_ovf %lu",
+           (unsigned long)v[0], (unsigned long)v[1], (unsigned long)v[2], (unsigned long)v[3],
+           (unsigned long)v[4], (unsigned long)v[5], (unsigned long)v[6]);
+  } else
+    debugf("ESPSTAT esp32: GET_STATS failed (%d)", r);
+  debugf("ESPSTAT stream free %u, heap free %u, bulk out %02x xfer_fail %lu",
+         (unsigned)xStreamBufferSpacesAvailable(esp.tx_stream), (unsigned)xPortGetFreeHeapSize(),
+         esp_bulk.ep_out, (unsigned long)esp.st_tx_xfer_fail);
+#ifdef ENABLE_NANOPORT
+  nanoport_print_stats();
+#endif
+}
+
 static void esp_wifi_task(__attribute__((unused)) void *parms) {
+  TickType_t last_stats = xTaskGetTickCount();
+  TickType_t last_attach = xTaskGetTickCount();
+  uint32_t attach_tries = 0;
   esp_event_t ev;
 
   for(;;) {
@@ -1008,6 +1162,8 @@ static void esp_wifi_task(__attribute__((unused)) void *parms) {
       case ESP_EV_MOUNT:
         esp_detach();          // the old one, if unplugged and replugged quickly
         esp.attach_reset = false;
+        attach_tries = 0;
+        last_attach = xTaskGetTickCount();
         esp_attach();
         break;
 
@@ -1063,6 +1219,28 @@ static void esp_wifi_task(__attribute__((unused)) void *parms) {
       esp_attach();
     }
 
+    // Plugged in while running, the ESP32 is powered up together with the
+    // USB-serial chip and may still be booting (WiFi init, autoconnect) when
+    // GET_INFO is sent. Its BOOT event is often sent before the host has
+    // opened the port and is lost, and not every stick has the DTR/RTS
+    // auto reset circuit. So keep trying while it's plugged in, every 3s,
+    // with another reset every third try.
+    if(esp.idx >= 0 && !esp.registered &&
+       xTaskGetTickCount() - last_attach >= pdMS_TO_TICKS(3000)) {
+      attach_tries++;
+      debugf("ESP: not attached yet, retry %lu", (unsigned long)attach_tries);
+      if(attach_tries % 3 == 0) esp.attach_reset = false;
+      esp_attach();
+      last_attach = xTaskGetTickCount();
+    }
+
+    // [esp] stats=1 in config.ini: diagnostic counters every 5s
+    if(esp.registered && inifile_config_get_int("esp", "stats", 0) &&
+       xTaskGetTickCount() - last_stats >= pdMS_TO_TICKS(5000)) {
+      last_stats = xTaskGetTickCount();
+      esp_stats_print();
+    }
+
     // all pending events have been handled (e.g. a BOOT right after the
     // MOUNT) and config.ini has been read: connect as configured there
     if(esp.registered && esp.autoconnect && inifile_config_is_read() &&
@@ -1078,14 +1256,20 @@ static bool esp_init(void) {
   if(esp.evt_queue) return true;
 
   esp.rx_buf    = pvPortMalloc(ESP_FRAME_MAX);
+#ifdef ESP_TX_STREAM_STATIC
+  static uint8_t tx_stream_mem[ESP_TX_STREAM_SIZE + 1];
+  static StaticStreamBuffer_t tx_stream_cb;
+  esp.tx_stream = xStreamBufferCreateStatic(ESP_TX_STREAM_SIZE, 1, tx_stream_mem, &tx_stream_cb);
+#else
   esp.tx_stream = xStreamBufferCreate(ESP_TX_STREAM_SIZE, 1);
+#endif
   esp.tx_mutex  = xSemaphoreCreateMutex();
   esp.cmd_mutex = xSemaphoreCreateMutex();
   esp.rsp_sem   = xSemaphoreCreateBinary();
   esp.evt_queue = xQueueCreate(ESP_EVT_QUEUE_LEN, sizeof(esp_event_t));
 
   if(esp.rx_buf && esp.tx_stream && esp.tx_mutex && esp.cmd_mutex && esp.rsp_sem && esp.evt_queue &&
-     xTaskCreate(esp_wifi_task, "esp_wifi", 1024, NULL, configMAX_PRIORITIES-10, NULL) == pdPASS)
+     xTaskCreate(esp_wifi_task, "esp_wifi", 1536, NULL, configMAX_PRIORITIES-10, NULL) == pdPASS)
     return true;
 
   usb_debugf("ESP: out of memory");
@@ -1130,7 +1314,20 @@ void tuh_cdc_mount_cb(uint8_t idx) {
   esp.rx_esc = esp.rx_bad = false;
   esp.reset_state = 0;
   xStreamBufferReset(esp.tx_stream);
+  esp_bulk.ep_out = 0;
+  esp_bulk.busy = false;
   esp.idx = idx;
+
+  uint16_t vid = 0, pid = 0;
+  tuh_vid_pid_get(itf_info.daddr, &vid, &pid);
+  usb_debugf("ESP: adapter %04x:%04x", vid, pid);
+
+#if CFG_TUH_API_EDPT_XFER
+  // look up the bulk OUT endpoint for the faster multi packet transfers
+  if(!tuh_descriptor_get_configuration(itf_info.daddr, 0, esp_epbuf.cfg, sizeof(esp_epbuf.cfg),
+                                       esp_cfg_done, itf_info.desc.bInterfaceNumber))
+    usb_debugf("ESP: configuration request failed, using CDC writes");
+#endif
 
   esp_event_t ev = { .type = ESP_EV_MOUNT };
   xQueueSend(esp.evt_queue, &ev, 0);
@@ -1146,6 +1343,8 @@ void tuh_cdc_umount_cb(uint8_t idx) {
   if(idx != esp.idx) return;
   esp.idx = -1;
   esp.reset_state = 0;
+  esp_bulk.ep_out = 0;
+  esp_bulk.busy = false;
 
   // release a task waiting for an answer
   bool waiting = false;

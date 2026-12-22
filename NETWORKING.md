@@ -31,6 +31,21 @@ The RP2xxx also supports a
 [ESP-Wifi](https://github.com/MiSTle-Dev/esp_wifi) to use a small
 ESP32 dongle to bridge between USB and Wifi.
 
+The Companion fetches one USB packet per millisecond from the dongle.
+Dongles whose USB-serial chip has 32 byte bulk packets (e.g. the CH343,
+1a86:55d3) can't keep up with the default 921600 baud: frames from the
+ESP32 arrive with CRC errors and connections hang. Lower the rate in
+`config.ini` for these:
+
+```
+[esp]
+esp_baud=460800
+```
+
+`stats=1` in the same section prints the counters of the link (frames,
+CRC/SLIP errors, drops on both sides) every 5 seconds on the debug
+console, which is also mirrored to telnet.
+
 ## Use cases
 
 Currently the following use cases are implemented:

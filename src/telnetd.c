@@ -22,7 +22,11 @@
 #endif
 
 #define TELNET_PORT     23
+#if defined(PICO_RP2350)
+#define TEE_BUF_LEN     4096   /* keeps what happened before the client connected */
+#else
 #define TEE_BUF_LEN     1024
+#endif
 #define SHELL_COMMAND_LEN 256
 #define TELNETD_STACK_WORDS 768
 
@@ -48,7 +52,8 @@ static void tee_write(const void *data, size_t size)
 {
     const char *p = data;
 
-    if (s_client_up && s_tee_lock && data && !TELNETD_IN_ISR()) {
+    /* also without a client, so it can replay what happened before */
+    if (s_tee_lock && data && !TELNETD_IN_ISR()) {
         static char prev;
         xSemaphoreTake(s_tee_lock, portMAX_DELAY);
         for (size_t i = 0; i < size; i++) {
@@ -139,7 +144,9 @@ static void session(int fd)
     tn_puts(fd, "\r\nMiSTle FPGA Companion monitor\r\n");
 
     xSemaphoreTake(s_tee_lock, portMAX_DELAY);
-    s_tee_rd = s_tee_wr;               /* drop the backlog, mirror from here on */
+    /* replay the backlog (e.g. the attach of a network adapter that came
+       up before the client could connect), then mirror from here on */
+    s_tee_rd = (s_tee_wr > TEE_BUF_LEN) ? s_tee_wr - TEE_BUF_LEN : 0;
     xSemaphoreGive(s_tee_lock);
 
     for (;;) {

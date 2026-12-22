@@ -124,6 +124,8 @@ void sntp_set_system_time(uint32_t sec);
 #define DEFAULT_TCP_RECVMBOX_SIZE 64
 #define DEFAULT_ACCEPTMBOX_SIZE 32
 #define TCPIP_MBOX_SIZE 64
+// esp_wifi: each received frame goes to the tcpip thread via tcpip_try_callback()
+#define MEMP_NUM_TCPIP_MSG_API 16
 #else
 #define DEFAULT_RAW_RECVMBOX_SIZE 8
 #define DEFAULT_UDP_RECVMBOX_SIZE 8
