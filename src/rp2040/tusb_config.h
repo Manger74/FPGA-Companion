@@ -161,8 +161,11 @@
 #define CFG_TUH_CDC_TX_BUFSIZE 2048
 
 // The esp_wifi data towards the adapter goes out in own multi packet bulk
-// transfers (tuh_edpt_xfer(), see mcu_hw_esp_wifi_poll())
+// transfers (tuh_edpt_xfer(), see mcu_hw_esp_wifi_poll()). Not on the
+// RP2040: the per endpoint state costs RAM that build doesn't have
+#if PICO_RP2350
 #define CFG_TUH_API_EDPT_XFER  1
+#endif
 
 // Set Line Coding on enumeration/mounted, value for cdc_line_coding_t
 // bit rate = 921600 (esp_wifi default), 1 stop bit, no parity, 8 bit data width

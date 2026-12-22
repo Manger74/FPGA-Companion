@@ -727,12 +727,15 @@ static void esp_reset_poll(uint8_t idx) {
 // multi packet transfers of up to ESP_XFER_SIZE bytes (tuh_edpt_xfer()), one
 // in flight, and PIO-USB moves one packet in every frame by itself. Without
 // an endpoint (descriptor not readable) the CDC FIFO is used as before.
+// RP2350 only (CFG_TUH_API_EDPT_XFER in tusb_config.h): the RP2040 build
+// is at its RAM limit and keeps the CDC writes.
 #define ESP_XFER_SIZE 2048
 static struct {
   volatile uint8_t daddr, ep_out;   // ep_out 0: not known, use tuh_cdc_write()
   volatile bool busy;
   uint16_t ep_size;
 } esp_bulk;
+#if CFG_TUH_API_EDPT_XFER
 CFG_TUH_MEM_SECTION static struct {
   TUH_EPBUF_DEF(cfg, 256);
   TUH_EPBUF_DEF(tx, ESP_XFER_SIZE);
@@ -771,6 +774,7 @@ static void esp_cfg_done(tuh_xfer_t *xfer) {
   }
   usb_debugf("ESP: no bulk out endpoint found, using CDC writes");
 }
+#endif // CFG_TUH_API_EDPT_XFER
 
 // called frequently from the USB task
 void mcu_hw_esp_wifi_poll(void) {
@@ -785,6 +789,7 @@ void mcu_hw_esp_wifi_poll(void) {
 
   if(xStreamBufferIsEmpty(esp.tx_stream)) return;
 
+#if CFG_TUH_API_EDPT_XFER
   if(esp_bulk.ep_out) {
     if(esp_bulk.busy) return;
     size_t n = xStreamBufferReceive(esp.tx_stream, esp_epbuf.tx, ESP_XFER_SIZE, 0);
@@ -803,6 +808,7 @@ void mcu_hw_esp_wifi_poll(void) {
     }
     return;
   }
+#endif
 
   uint32_t avail = tuh_cdc_write_available(idx);
   bool written = false;
@@ -1316,10 +1322,12 @@ void tuh_cdc_mount_cb(uint8_t idx) {
   tuh_vid_pid_get(itf_info.daddr, &vid, &pid);
   usb_debugf("ESP: adapter %04x:%04x", vid, pid);
 
+#if CFG_TUH_API_EDPT_XFER
   // look up the bulk OUT endpoint for the faster multi packet transfers
   if(!tuh_descriptor_get_configuration(itf_info.daddr, 0, esp_epbuf.cfg, sizeof(esp_epbuf.cfg),
                                        esp_cfg_done, itf_info.desc.bInterfaceNumber))
     usb_debugf("ESP: configuration request failed, using CDC writes");
+#endif
 
   esp_event_t ev = { .type = ESP_EV_MOUNT };
   xQueueSend(esp.evt_queue, &ev, 0);
