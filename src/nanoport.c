@@ -59,7 +59,7 @@
 #define NP_MIN_FRAME   14
 // frames buffered for the Amiga (power of two)
 #if PICO_RP2350
-#define NP_RXQ         8
+#define NP_RXQ         16
 #else
 #define NP_RXQ         4      // the RP2040 is short of ram
 #endif

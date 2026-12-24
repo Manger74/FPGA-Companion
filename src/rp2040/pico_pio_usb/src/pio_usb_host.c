@@ -691,7 +691,7 @@ static void __no_inline_not_in_flash_func(usb_bulk_in_burst)(pio_port_t *pp, end
 enum {
   // No new transaction after this frame time. A full size one takes about
   // 55us, so the bus is idle again well before the next SOF.
-  BULK_BURST_DEADLINE_US = 880,
+  BULK_BURST_DEADLINE_US = 840,
   // A device which is moving data refills or empties its buffer within some
   // 10us and is asked again at once. One which has nothing to send (or is
   // congested) is only asked now and then.
