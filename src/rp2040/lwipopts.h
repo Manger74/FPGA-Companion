@@ -34,19 +34,36 @@
 #define MEM_LIBC_MALLOC             0
 #endif
 #define MEM_ALIGNMENT               4
+// segments in flight per connection. The RP2350 has the ram for a window which
+// covers the round trip of a WiFi link and keeps data coming in while the
+// last chunk is being written to the sd card
+#if PICO_RP2350
+#define TCP_WND_SEGS                16
+#define MEM_SIZE                    (24 * TCP_MSS)
+#else
+#define TCP_WND_SEGS                MAX_CONCURRENT_CX_HINT
 #define MEM_SIZE                    (MAX_CONCURRENT_CX_HINT * TCP_MSS)
+#endif
 #define MEMP_NUM_ARP_QUEUE          10
+#if PICO_RP2350
+#define PBUF_POOL_SIZE              48
+#else
 #define PBUF_POOL_SIZE              24
+#endif
 #define LWIP_ARP                    1
 #define LWIP_ETHERNET               1
 #define LWIP_ICMP                   1
 #define LWIP_RAW                    1
 #define TCP_MSS                     1460
-#define TCP_WND                     (MAX_CONCURRENT_CX_HINT * TCP_MSS)
-#define TCP_SND_BUF                 (MAX_CONCURRENT_CX_HINT * TCP_MSS)
+#define TCP_WND                     (TCP_WND_SEGS * TCP_MSS)
+#define TCP_SND_BUF                 (TCP_WND_SEGS * TCP_MSS)
 #define TCP_SND_QUEUELEN            ((4 * (TCP_SND_BUF) + (TCP_MSS - 1)) / (TCP_MSS))
 #define TCP_LISTEN_BACKLOG          1
+#if PICO_RP2350
+#define MEMP_NUM_TCP_SEG            96
+#else
 #define MEMP_NUM_TCP_SEG            32
+#endif
 #define MEMP_NUM_NETCONN            8
 #define MEMP_NUM_TCP_PCB            (MAX_CONCURRENT_CX_HINT)
 #define MEMP_NUM_TCP_PCB_LISTEN     (NUM_SERVER_HINT)

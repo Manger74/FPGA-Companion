@@ -324,6 +324,18 @@ static list_result_t send_list(int dfd, const char *path, bool names_only,
 }
 
 /* ---- transfers ------------------------------------------------------------ */
+/* tells on the debug console what limited a transfer: the network or the card */
+static void log_speed(const char *what, uint32_t bytes, TickType_t total,
+                      TickType_t net, TickType_t card)
+{
+    uint32_t ms = total * portTICK_PERIOD_MS;
+    if (!ms)
+        ms = 1;
+    debugf("FTP: %s %lu bytes in %lu ms, %lu kB/s (waited %lu ms for the network, %lu ms for the card)",
+           what, (unsigned long)bytes, (unsigned long)ms, (unsigned long)(bytes / ms),
+           (unsigned long)(net * portTICK_PERIOD_MS), (unsigned long)(card * portTICK_PERIOD_MS));
+}
+
 static void do_retr(ftps_t *fs, const char *path)
 {
     char full[FPATH_MAX];
@@ -358,24 +370,32 @@ static void do_retr(ftps_t *fs, const char *path)
     }
 
     bool ok = true;
+    uint32_t bytes = 0;
+    TickType_t start = xTaskGetTickCount(), t_net = 0, t_card = 0;
     for (;;) {
         UINT br = 0;
+        TickType_t t = xTaskGetTickCount();
         sdc_lock();
         FRESULT rr = f_read(&f, fs->xbuf, XFER_CHUNK, &br);
         sdc_unlock();
+        t_card += xTaskGetTickCount() - t;
         if (rr != FR_OK) {
             ok = false;
             break;
         }
         if (br == 0)
             break;
+        t = xTaskGetTickCount();
         if (!send_all(dfd, fs->xbuf, br)) {
             ok = false;
             break;
         }
+        t_net += xTaskGetTickCount() - t;
+        bytes += br;
         if (br < XFER_CHUNK)
             break;
     }
+    log_speed("sent", bytes, xTaskGetTickCount() - start, t_net, t_card);
 
     sdc_lock();
     f_close(&f);
@@ -430,8 +450,11 @@ static void do_stor(ftps_t *fs, const char *path)
 
     bool ok = true;
     uint32_t total = restart_at;        /* track offset to pinpoint a bad write */
+    TickType_t start = xTaskGetTickCount(), t_net = 0, t_card = 0;
     for (;;) {
+        TickType_t t = xTaskGetTickCount();
         int r = lwip_recv(dfd, fs->xbuf, XFER_CHUNK, 0);
+        t_net += xTaskGetTickCount() - t;
         if (r == 0)
             break;
         if (r < 0) {
@@ -439,9 +462,11 @@ static void do_stor(ftps_t *fs, const char *path)
             break;
         }
         UINT bw = 0;
+        t = xTaskGetTickCount();
         sdc_lock();
         FRESULT wr = f_write(&f, fs->xbuf, (UINT)r, &bw);
         sdc_unlock();
+        t_card += xTaskGetTickCount() - t;
         if (wr != FR_OK || bw != (UINT)r) {
             debugf("FTP: STOR write failed at offset %lu (recv=%d written=%u fr=%d)",
                    (unsigned long)total, r, bw, wr);
@@ -450,6 +475,7 @@ static void do_stor(ftps_t *fs, const char *path)
         }
         total += (uint32_t)bw;
     }
+    log_speed("received", total - restart_at, xTaskGetTickCount() - start, t_net, t_card);
 
     sdc_lock();
     f_close(&f);
