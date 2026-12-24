@@ -28,6 +28,9 @@ extern CFG_TUH_MEM_SECTION struct {
 #include "../mcu_hw.h"
 #include "../at_wifi.h"
 #include "asix_host.h"
+#ifdef ENABLE_USB_CORE1
+#include "usb_core1.h"
+#endif
 #ifdef ENABLE_NANOPORT
 #include "../nanoport.h"
 #endif
@@ -373,6 +376,7 @@ void mcu_hw_asix_start(void) {
 #define ESP_CMD_DISCONNECT     0x05
 #define ESP_CMD_GET_STATS      0x07
 #define ESP_CMD_SET_BAUD       0x08   // esp_wifi 0.2+
+#define ESP_CMD_SET_TX_POWER   0x09   // esp_wifi 0.3+
 
 #define ESP_ST_OK              0x00
 #define ESP_ST_ERR_INVALID     0x01
@@ -441,6 +445,8 @@ static struct {
   uint8_t *rx_buf;
   uint16_t rx_len;
   bool rx_esc, rx_bad;
+  bool ftdi;                     // the adapter uses an FTDI chip
+  TickType_t rx_check;
 
   // TX: any task SLIP encodes complete frames into tx_stream, the USB task
   // moves them into the CDC FIFO
@@ -464,12 +470,13 @@ static inline bool esp_active(void) {
   return network_status & NETWORK_STATUS_ESP;
 }
 
-// CRC-16/CCITT-FALSE, the crc of each frame
-static uint16_t esp_crc16(uint16_t crc, uint8_t b) {
-  crc ^= b << 8;
-  for(int i=0;i<8;i++)
-    crc = (crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1;
-  return crc;
+// CRC-16/CCITT-FALSE, the crc of each frame, four bits at a time
+static inline uint16_t esp_crc16(uint16_t crc, uint8_t b) {
+  static const uint16_t tab[16] = {
+    0x0000, 0x1021, 0x2042, 0x3063, 0x4084, 0x50a5, 0x60c6, 0x70e7,
+    0x8108, 0x9129, 0xa14a, 0xb16b, 0xc18c, 0xd1ad, 0xe1ce, 0xf1ef };
+  crc = (crc << 4) ^ tab[(crc >> 12) ^ (b >> 4)];
+  return (crc << 4) ^ tab[(crc >> 12) ^ (b & 0x0f)];
 }
 
 /* ---------------------------- SLIP transmit ---------------------------- */
@@ -684,13 +691,16 @@ static void esp_rx_byte(uint8_t b) {
 
 // Invoked when received new data
 void tuh_cdc_rx_cb(uint8_t idx) {
-  uint8_t buf[64];
-  uint32_t n;
+  static uint8_t buf[CFG_TUH_CDC_RX_EPSIZE];
+  uint32_t n, pos = 2;
 
   while((n = tuh_cdc_read(idx, buf, sizeof(buf))) > 0)
     if(idx == esp.idx)
-      for(uint32_t i=0;i<n;i++)
-        esp_rx_byte(buf[i]);
+      for(uint32_t i=0;i<n;i++,pos++)
+        // Every packet of an FTDI chip starts with two status bytes. TinyUSB
+        // only removes those of the first packet of a transfer.
+        if(!esp.ftdi || pos % 64 >= 2)
+          esp_rx_byte(buf[i]);
 }
 
 static void esp_line_state_cb(__attribute__((unused)) tuh_xfer_t *xfer) { }
@@ -782,6 +792,13 @@ void mcu_hw_esp_wifi_poll(void) {
   if(idx < 0) return;
 
   if(esp.reset_state) esp_reset_poll(idx);
+
+  // TinyUSB doesn't start another transfer after a failed one. Reading does,
+  // if none is running. Otherwise the link would be dead until it's replugged.
+  if(xTaskGetTickCount() - esp.rx_check >= pdMS_TO_TICKS(20)) {
+    esp.rx_check = xTaskGetTickCount();
+    tuh_cdc_rx_cb(idx);
+  }
 
   uint32_t baud = esp.baud_req;
   if(baud && tuh_cdc_set_baudrate(idx, baud, esp_baud_cb, 0))
@@ -1102,6 +1119,14 @@ static void esp_autoconnect(void) {
   esp.target_baud = inifile_config_get_int("esp", "esp_baud", 0);
   esp_set_link_baud();
 
+  // [esp] txpower=2..21 (dBm), the ESP32's own default if not set
+  int power = inifile_config_get_int("esp", "txpower", 0);
+  if(power >= 2 && power <= 21) {
+    uint8_t p = 4 * power;
+    int st = esp_command(ESP_CMD_SET_TX_POWER, &p, 1, NULL, 0, NULL, 1000);
+    debugf("ESP: WiFi power %d dBm%s", power, st == ESP_ST_OK ? "" : " failed, esp_wifi 0.3+ needed");
+  }
+
   if(!inifile_config_has("wifi", "ssid") || !inifile_config_has("wifi", "pass")) {
     debugf("ESP: No WiFi setup");
     return;
@@ -1145,6 +1170,9 @@ static void esp_stats_print(void) {
   debugf("ESPSTAT stream free %u, heap free %u, bulk out %02x xfer_fail %lu",
          (unsigned)xStreamBufferSpacesAvailable(esp.tx_stream), (unsigned)xPortGetFreeHeapSize(),
          esp_bulk.ep_out, (unsigned long)esp.st_tx_xfer_fail);
+#ifdef ENABLE_USB_CORE1
+  usb_core1_print_stats();
+#endif
 #ifdef ENABLE_NANOPORT
   nanoport_print_stats();
 #endif
@@ -1321,6 +1349,7 @@ void tuh_cdc_mount_cb(uint8_t idx) {
   uint16_t vid = 0, pid = 0;
   tuh_vid_pid_get(itf_info.daddr, &vid, &pid);
   usb_debugf("ESP: adapter %04x:%04x", vid, pid);
+  esp.ftdi = (vid == 0x0403);
 
 #if CFG_TUH_API_EDPT_XFER
   // look up the bulk OUT endpoint for the faster multi packet transfers

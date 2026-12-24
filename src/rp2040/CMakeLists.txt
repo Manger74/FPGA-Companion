@@ -45,11 +45,17 @@ set(PICO2BOARDS PICO2 DEV25K MSP2_20K MINI20K)
 if( BOARD IN_LIST PICO2BOARDS)
    message("Building for RP2350")
    set(PICO_BOARD pico2_w)
+   set(TARGET_IS_RP2350 ON)
    set(TARGET rp2350)
 else()
    message("Building for RP2040")
    set(PICO_BOARD pico_w)
    set(TARGET rp2040)
+endif()
+
+# The RP2350 uses its own copy of Pico-PIO-USB with faster bulk transfers
+if(TARGET_IS_RP2350)
+   set(PICO_PIO_USB_PATH ${CMAKE_CURRENT_LIST_DIR}/pico_pio_usb)
 endif()
 
 # Pull in SDK (must be before project)
@@ -106,6 +112,12 @@ add_executable(${PROJECT}
 )
 
 family_add_pico_pio_usb(${PROJECT})
+
+# PIO-USB on the second core with several bulk packets per frame
+if(TARGET_IS_RP2350)
+   target_sources(${PROJECT} PRIVATE usb_core1.c)
+   target_compile_definitions(${PROJECT} PRIVATE ENABLE_USB_CORE1 PIO_USB_HOST_BULK_BURST=1)
+endif()
 
 # regenerate version.h from git on every build
 add_custom_target(version_h

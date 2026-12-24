@@ -63,6 +63,10 @@ CFG_TUH_MEM_SECTION struct {
   TUH_EPBUF_DEF(buf, 128*sizeof(uint16_t));
 } desc;
 
+#ifdef ENABLE_USB_CORE1
+#include "usb_core1.h"
+#endif
+
 TaskHandle_t pio_usb_task_handle = NULL;
 extern void usb_jtag_poll(void);
 extern void mcu_hw_esp_wifi_poll(void);
@@ -75,8 +79,9 @@ static void pio_usb_task(__attribute__((unused)) void *parms) {
   usb_xbox_init();
 #endif
   
+  int loops = 100;
   while(1) {
-    for(int i=0;i<100;i++) {
+    for(int i=0;i<loops;i++) {
       tuh_task();
 #if CFG_TUH_CDC
       // feed queued frames to the esp_wifi adapter
@@ -100,7 +105,18 @@ static void pio_usb_task(__attribute__((unused)) void *parms) {
 #ifdef ENABLE_PS2_KBD
     ps2kbd_poll();          // PS/2 keyboard on the companion (GP10/GP11)
 #endif
+#ifdef ENABLE_USB_CORE1
+    // Core 1 wakes this up as soon as a transfer is done, so the next one can
+    // still use the same USB frame. There's little to do then.
+    static bool configured = false;
+    if(!configured && inifile_config_is_read()) {
+      configured = true;
+      usb_core1_set_burst(inifile_config_get_int("usb", "burst", 1));
+    }
+    loops = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1)) ? 10 : 100;
+#else
     vTaskDelay(pdMS_TO_TICKS(1));
+#endif
   }
 }
 
@@ -616,6 +632,9 @@ void mcu_hw_init(void) {
     .role = TUSB_ROLE_HOST,
     .speed = TUSB_SPEED_AUTO
   };
+#ifdef ENABLE_USB_CORE1
+  usb_core1_configure();
+#endif
   tusb_init(BOARD_TUH_RHPORT, &host_init);
   
 #ifdef ENABLE_USB_DEVICE
@@ -627,6 +646,10 @@ void mcu_hw_init(void) {
 #endif
 
   xTaskCreate(pio_usb_task, "usb_task", 2048, NULL, configMAX_PRIORITIES, &pio_usb_task_handle);
+
+#ifdef ENABLE_USB_CORE1
+  usb_core1_start(&pio_usb_task_handle);
+#endif
 
 #ifdef WS2812_PIN
   uint offset = pio_add_program(pio0, &ws2812_program);  
@@ -713,8 +736,9 @@ void mcu_hw_upload_core(char *name) {
 
   // stop the USB task. This requires the sector read routine to
   // call the tuh_task while waiting
-  vTaskDelete(pio_usb_task_handle);
-  pio_usb_task_handle = NULL;
+  TaskHandle_t usb_task = pio_usb_task_handle;
+  pio_usb_task_handle = NULL;   // first, core 1 may be about to wake it up
+  vTaskDelete(usb_task);
 
   // TODO: Check why this locks up ...
   //  vTaskDelete(menu_handle);

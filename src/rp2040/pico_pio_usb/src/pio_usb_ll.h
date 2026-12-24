@@ -152,8 +152,16 @@ uint8_t pio_usb_bus_wait_handshake(pio_port_t *pp);
 void pio_usb_bus_send_token(pio_port_t *pp, uint8_t token, uint8_t addr,
                             uint8_t ep_num);
 
+// Wait until no frame is being processed by another core. Does nothing if the
+// frames run on this core.
+void pio_usb_host_wait_frame_end(void);
+
 static __always_inline port_pin_status_t
 pio_usb_bus_get_line_state(root_port_t *root) {
+  // Reading the state in the middle of a packet returns nonsense, and the
+  // workaround below disturbs the reception.
+  pio_usb_host_wait_frame_end();
+
 #if defined(PICO_RP2350) && PICO_RP2350
   // RP2350-E9 Errata affect up to rev A2/B0
   // workaround: disable input enable (to drain leaked current), then enable it immediately before reading

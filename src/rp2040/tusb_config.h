@@ -165,6 +165,11 @@
 // RP2040: the per endpoint state costs RAM that build doesn't have
 #if PICO_RP2350
 #define CFG_TUH_API_EDPT_XFER  1
+
+// PIO-USB moves several packets per frame on the RP2350 (see usb_core1.c).
+// That needs transfers of more than one packet to be of any use.
+#define CFG_TUH_CDC_RX_EPSIZE  1024
+#define CFG_TUH_CDC_RX_BUFSIZE 4096
 #endif
 
 // Set Line Coding on enumeration/mounted, value for cdc_line_coding_t

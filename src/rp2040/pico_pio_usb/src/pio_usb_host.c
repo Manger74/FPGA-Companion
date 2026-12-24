@@ -47,6 +47,11 @@ static uint8_t keepalive_encoded[1];
 
 static bool sof_timer(repeating_timer_t *_rt);
 
+// The core which runs pio_usb_host_frame() if it isn't the one of the USB
+// stack, else -1: the frame is an interrupt then, and never seen half done.
+static volatile int8_t frame_core = -1;
+static volatile bool frame_running;
+
 //--------------------------------------------------------------------+
 // Application API
 //--------------------------------------------------------------------+
@@ -134,6 +139,24 @@ void pio_usb_host_restart(void) {
   while (start_timer_flag) {
     continue;
   }
+}
+
+void pio_usb_host_set_frame_core(uint8_t core) {
+  frame_core = core;
+}
+
+// Whatever has been written before this call is seen by the next frame, and the
+// frame which may not have seen it is over when this returns.
+void __no_inline_not_in_flash_func(pio_usb_host_wait_frame_end)(void) {
+  if (frame_core < 0 || (int8_t)get_core_num() == frame_core) {
+    return;
+  }
+  __dmb();
+  uint32_t const started = get_time_us_32();
+  while (frame_running && (uint32_t)(get_time_us_32() - started) < 5000) {
+    tight_loop_contents();
+  }
+  __dmb();
 }
 
 //--------------------------------------------------------------------+
@@ -664,8 +687,126 @@ static void __no_inline_not_in_flash_func(usb_bulk_in_burst)(pio_port_t *pp, end
 }
 #endif // PIO_USB_HOST_BULK_IN_BURST
 
+#if PIO_USB_HOST_BULK_BURST
+enum {
+  // No new transaction after this frame time. A full size one takes about
+  // 55us, so the bus is idle again well before the next SOF.
+  BULK_BURST_DEADLINE_US = 880,
+  // A device which is moving data refills or empties its buffer within some
+  // 10us and is asked again at once. One which has nothing to send (or is
+  // congested) is only asked now and then.
+  BULK_BURST_IN_FAST_NAKS = 10,
+  BULK_BURST_IN_IDLE_US = 60,
+  BULK_BURST_OUT_FAST_NAKS = 3,
+  BULK_BURST_OUT_RETRY_US = 15,
+  BULK_BURST_OUT_IDLE_US = 150,
+};
+
+pio_usb_bulk_burst_stats_t pio_usb_bulk_burst_stats;
+static volatile bool bulk_burst_enabled = true;
+
+void pio_usb_host_set_bulk_burst(bool enable) {
+  bulk_burst_enabled = enable;
+}
+
+static __always_inline bool bulk_burst_ep(endpoint_t *ep, int root_idx) {
+  return ep->size && ep->size <= PIO_USB_EP_SIZE && ep->root_idx == root_idx &&
+         (ep->attr & 0x03) == EP_ATTR_BULK && !ep->need_pre;
+}
+
+// Keeps moving packets of all bulk endpoints of a full speed port in turn until
+// the frame is nearly over. Completed transfers are reported right away, so the
+// stack can queue the next one while this is still running.
+static void __no_inline_not_in_flash_func(usb_bulk_burst)(pio_port_t *pp, int root_idx,
+                                                         uint32_t frame_started) {
+  root_port_t *root = PIO_USB_ROOT_PORT(root_idx);
+  uint8_t eps[PIO_USB_EP_POOL_CNT];
+  uint8_t naks[PIO_USB_EP_POOL_CNT];
+  uint16_t next_us[PIO_USB_EP_POOL_CNT]; // frame time of the next try
+  int cnt = 0;
+
+  for (int ep_idx = 0; ep_idx < PIO_USB_EP_POOL_CNT; ep_idx++) {
+    if (bulk_burst_ep(PIO_USB_ENDPOINT(ep_idx), root_idx)) {
+      eps[cnt] = ep_idx;
+      naks[cnt] = 0;
+      next_us[cnt] = 0;
+      cnt++;
+    }
+  }
+  if (!cnt) {
+    return;
+  }
+
+  configure_root_port(pp, root);
+
+  while (true) {
+    for (int i = 0; i < cnt; i++) {
+      endpoint_t *ep = PIO_USB_ENDPOINT(eps[i]);
+      uint32_t const now = get_time_us_32() - frame_started;
+      if (now >= BULK_BURST_DEADLINE_US || root->suspended) {
+        return;
+      }
+      if (now < next_us[i] || !ep->has_transfer || ep->transfer_aborted ||
+          !bulk_burst_ep(ep, root_idx)) {
+        continue;
+      }
+      __dmb(); // has_transfer is set last, see pio_usb_ll_transfer_start()
+
+      bool const is_in = ep->ep_num & EP_IN;
+      uint8_t const toggle = ep->data_id;
+      ep->transfer_started = true;
+      int const res = is_in ? usb_in_transaction(pp, ep) : usb_out_transaction(pp, ep);
+      ep->transfer_started = false;
+
+      if (res < 0) {
+        // leave the retry to the next frame
+        pio_usb_bulk_burst_stats.errors++;
+        next_us[i] = UINT16_MAX;
+      } else if (ep->data_id != toggle) {
+        if (is_in) {
+          pio_usb_bulk_burst_stats.in_packets++;
+        } else {
+          pio_usb_bulk_burst_stats.out_packets++;
+        }
+        naks[i] = 0;
+      } else {
+        uint16_t wait = 0;
+        if (is_in) {
+          pio_usb_bulk_burst_stats.in_naks++;
+          if (naks[i] >= BULK_BURST_IN_FAST_NAKS) {
+            wait = BULK_BURST_IN_IDLE_US;
+          }
+        } else {
+          pio_usb_bulk_burst_stats.out_naks++;
+          wait = naks[i] >= BULK_BURST_OUT_FAST_NAKS ? BULK_BURST_OUT_IDLE_US
+                                                     : BULK_BURST_OUT_RETRY_US;
+        }
+        if (naks[i] < UINT8_MAX) {
+          naks[i]++;
+        }
+        next_us[i] = get_time_us_32() - frame_started + wait;
+      }
+
+      if (root->ints) {
+        pio_usb_host_irq_handler(root_idx);
+      }
+    }
+  }
+}
+#endif // PIO_USB_HOST_BULK_BURST
+
+static void host_frame(void);
+
 void __not_in_flash_func(pio_usb_host_frame)(void) {
-#if PIO_USB_HOST_BULK_STREAM || PIO_USB_HOST_BULK_IN_BURST
+  frame_running = true;
+  __dmb();
+  host_frame();
+  __dmb();
+  frame_running = false;
+}
+
+static void __no_inline_not_in_flash_func(host_frame)(void) {
+#if PIO_USB_HOST_BULK_STREAM || PIO_USB_HOST_BULK_IN_BURST || PIO_USB_HOST_BULK_BURST
   uint32_t const frame_started = get_time_us_32();
 #endif
 #if PIO_USB_HOST_BULK_STREAM
@@ -736,6 +877,7 @@ void __not_in_flash_func(pio_usb_host_frame)(void) {
         active = active || bulk_ring != NULL;
 #endif
         if (active) {
+          __dmb(); // has_transfer is set last, see pio_usb_ll_transfer_start()
           ep->transfer_started = live;
 
           if (ep->need_pre) {
@@ -815,6 +957,18 @@ void __not_in_flash_func(pio_usb_host_frame)(void) {
   }
 #endif
 
+#if PIO_USB_HOST_BULK_BURST
+  for (int root_idx = 0; bulk_burst_enabled && root_idx < PIO_USB_ROOT_PORT_CNT; root_idx++) {
+    root_port_t *root = PIO_USB_ROOT_PORT(root_idx);
+    if (root->initialized && root->connected && !root->suspended && root->is_fullspeed) {
+      if (root->ints) {
+        pio_usb_host_irq_handler(root_idx); // results of the normal pass
+      }
+      usb_bulk_burst(pp, root_idx, frame_started);
+    }
+  }
+#endif
+
   // check for new connection to root hub
   for (int root_idx = 0; root_idx < PIO_USB_ROOT_PORT_CNT; root_idx++) {
     root_port_t *root = PIO_USB_ROOT_PORT(root_idx);
@@ -838,6 +992,12 @@ void __not_in_flash_func(pio_usb_host_frame)(void) {
 
 #if PIO_USB_HOST_BULK_STREAM
   bulk_stream_frame_end(get_time_us_32() - frame_started);
+#endif
+#if PIO_USB_HOST_BULK_BURST
+  uint32_t const frame_us = get_time_us_32() - frame_started;
+  if (frame_us > pio_usb_bulk_burst_stats.max_frame_us) {
+    pio_usb_bulk_burst_stats.max_frame_us = frame_us;
+  }
 #endif
   sof_count++;
 
@@ -870,6 +1030,7 @@ void pio_usb_host_port_reset_start(uint8_t root_idx) {
 
   // bus is not operating while in reset
   root->suspended = true;
+  pio_usb_host_wait_frame_end();
 
   // Force line state to SE0
   gpio_set_outover(root->pin_dp,  GPIO_OVERRIDE_LOW);
@@ -904,8 +1065,11 @@ void pio_usb_host_close_device(uint8_t root_idx, uint8_t device_address) {
         continue;
       }
 #endif
+      ep->transfer_aborted = true;
+      pio_usb_host_wait_frame_end();
       ep->size = 0;
       ep->has_transfer = false;
+      ep->transfer_aborted = false;
 #if PIO_USB_HOST_ISOCHRONOUS
       if (ep == iso_ring_ep) {
         iso_ring_ep = NULL;
@@ -965,7 +1129,11 @@ bool pio_usb_host_endpoint_close(uint8_t root_idx, uint8_t device_address,
     return false; // still streaming; the ring's owner must stop it first
   }
 #endif
+  ep->transfer_aborted = true;
+  pio_usb_host_wait_frame_end();
   ep->size = 0; // mark as closed
+  ep->has_transfer = false;
+  ep->transfer_aborted = false;
 #if PIO_USB_HOST_ISOCHRONOUS
   if (ep == iso_ring_ep) {
     iso_ring_ep = NULL;
@@ -1068,6 +1236,7 @@ bool pio_usb_host_endpoint_abort_transfer(uint8_t root_idx, uint8_t device_addre
 
   // mark transfer as aborted
   ep->transfer_aborted = true;
+  pio_usb_host_wait_frame_end();
 
   // Race potential: SOF timer can be called before transfer_aborted is actually set
   // and started the transfer. Wait 1 usb frame for transaction to complete.

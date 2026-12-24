@@ -31,7 +31,27 @@ The RP2xxx also supports a
 [ESP-Wifi](https://github.com/MiSTle-Dev/esp_wifi) to use a small
 ESP32 dongle to bridge between USB and Wifi.
 
-The Companion fetches one USB packet per millisecond from the dongle.
+The fastest dongles are boards with an ESP32-C3 or ESP32-S3 whose USB port
+is connected directly to the chip, e.g. the ESP32-C3 Super Mini or the
+LILYGO T-Dongle-S3, running esp_wifi 0.3 or later. They have no serial
+connection which limits the speed.
+
+RP2350 builds move as many USB packets per millisecond as fit on the bus.
+For this the USB host runs on the second core (`src/rp2040/usb_core1.c`).
+If a USB device has trouble with that, `burst=0` limits it to one packet
+per millisecond. The transmit power of the dongle can be set with
+`txpower` (2 to 21 dBm). Many ESP32-C3 Super Mini boards don't connect at
+full power, their firmware uses 8.5 dBm if nothing is set here:
+
+```
+[usb]
+burst=0
+
+[esp]
+txpower=8
+```
+
+RP2040 builds fetch one USB packet per millisecond from the dongle.
 Dongles whose USB-serial chip has 32 byte bulk packets (e.g. the CH343,
 1a86:55d3) can't keep up with the default 921600 baud: frames from the
 ESP32 arrive with CRC errors and connections hang. Lower the rate in

@@ -71,6 +71,18 @@ typedef struct {
 #define PIO_USB_HOST_BULK_IN_BURST 0
 #endif
 
+// Use the idle rest of each frame for further packets of all queued bulk
+// transfers, IN and OUT. Meant for a frame handler with a core of its own (see
+// pio_usb_host_set_frame_core()), as it stays busy for most of the frame while
+// a bulk endpoint is open. Replaces PIO_USB_HOST_BULK_IN_BURST.
+#ifndef PIO_USB_HOST_BULK_BURST
+#define PIO_USB_HOST_BULK_BURST 0
+#endif
+
+#if PIO_USB_HOST_BULK_BURST && (PIO_USB_HOST_BULK_IN_BURST || PIO_USB_HOST_BULK_STREAM)
+#error "PIO_USB_HOST_BULK_BURST can't be combined with the other bulk modes"
+#endif
+
 // RX packet buffer: SYNC + PID + data + CRC16. Full speed isochronous
 // packets carry up to 1023 bytes of data.
 #ifndef PIO_USB_RX_BUFFER_SIZE
