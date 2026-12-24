@@ -631,6 +631,11 @@ static void session(ftps_t *fs)
                     reply(fs, "550 Directory listing failed.");
             } else if (!strcmp(line, "SIZE")) {
                 if (resolve(fs, arg, path, sizeof(path))) {
+                    /* curl gives up if it can't get the size */
+                    if (!strcmp(path, SPEEDTEST_PATH)) {
+                        replyf(fs, "213 %lu", (unsigned long)SPEEDTEST_SIZE);
+                        continue;
+                    }
                     char full[FPATH_MAX];
                     full_path(path, full, sizeof(full));
                     FILINFO fno;
