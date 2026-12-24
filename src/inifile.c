@@ -574,8 +574,14 @@ static const struct {
   { "WIFI", "SSID", CONFIG_TYPE_STRING, NULL },
   { "WIFI", "PASS", CONFIG_TYPE_STRING, NULL },
 
-  // esp_wifi adapter on USB: baudrate of the link
+  // esp_wifi adapter on USB: baudrate of the link, diagnostic counters and
+  // transmit power in dBm
   { "ESP", "ESP_BAUD", CONFIG_TYPE_INT, NULL },
+  { "ESP", "STATS", CONFIG_TYPE_INT, NULL },
+  { "ESP", "TXPOWER", CONFIG_TYPE_INT, NULL },
+
+  // several bulk packets per USB frame (RP2350)
+  { "USB", "BURST", CONFIG_TYPE_INT, NULL },
 
   // (S)NTP
   { "NTP", "IP", CONFIG_TYPE_IP, NULL },
