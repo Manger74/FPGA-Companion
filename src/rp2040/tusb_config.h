@@ -170,6 +170,7 @@
 // That needs transfers of more than one packet to be of any use.
 #define CFG_TUH_CDC_RX_EPSIZE  1024
 #define CFG_TUH_CDC_RX_BUFSIZE 4096
+#define CFG_TUH_CDC_TX_EPSIZE  2048   // for mcu_hw_esp_wifi_poll() without own transfers
 #endif
 
 // Set Line Coding on enumeration/mounted, value for cdc_line_coding_t

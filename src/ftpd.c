@@ -336,6 +336,45 @@ static void log_speed(const char *what, uint32_t bytes, TickType_t total,
            (unsigned long)(net * portTICK_PERIOD_MS), (unsigned long)(card * portTICK_PERIOD_MS));
 }
 
+/* Transfers of the file "/speedtest" measure the network alone: a download
+ * returns generated data, an upload is thrown away. The card isn't used. */
+#define SPEEDTEST_PATH       "speedtest"   /* as returned by resolve() */
+#define SPEEDTEST_SIZE       (8 * 1024 * 1024)
+
+static void do_speedtest(ftps_t *fs, bool upload)
+{
+    fs->restart_at = 0;
+    reply(fs, "150 Opening data connection.");
+    int dfd = data_accept(fs);
+    if (dfd < 0) {
+        reply(fs, "425 No data connection.");
+        return;
+    }
+
+    bool ok = true;
+    uint32_t bytes = 0;
+    TickType_t start = xTaskGetTickCount();
+    if (upload) {
+        int r;
+        while ((r = lwip_recv(dfd, fs->xbuf, XFER_CHUNK, 0)) > 0)
+            bytes += (uint32_t)r;
+        ok = (r == 0);
+    } else {
+        for (int i = 0; i < XFER_CHUNK; i++)
+            fs->xbuf[i] = (uint8_t)(i * 7 + (i >> 8));
+        while (ok && bytes < SPEEDTEST_SIZE) {
+            ok = send_all(dfd, fs->xbuf, XFER_CHUNK);
+            if (ok)
+                bytes += XFER_CHUNK;
+        }
+    }
+    TickType_t total = xTaskGetTickCount() - start;
+    log_speed(upload ? "speedtest received" : "speedtest sent", bytes, total, total, 0);
+
+    lwip_close(dfd);
+    reply(fs, ok ? "226 Transfer complete." : "426 Transfer aborted.");
+}
+
 static void do_retr(ftps_t *fs, const char *path)
 {
     char full[FPATH_MAX];
@@ -605,13 +644,21 @@ static void session(ftps_t *fs)
                 }
                 reply(fs, "550 Not found.");
             } else if (!strcmp(line, "RETR")) {
-                if (resolve(fs, arg, path, sizeof(path)))
-                    do_retr(fs, path);
+                if (resolve(fs, arg, path, sizeof(path))) {
+                    if (!strcmp(path, SPEEDTEST_PATH))
+                        do_speedtest(fs, false);
+                    else
+                        do_retr(fs, path);
+                }
                 else
                     reply(fs, "550 Bad path.");
             } else if (!strcmp(line, "STOR")) {
-                if (resolve(fs, arg, path, sizeof(path)))
-                    do_stor(fs, path);
+                if (resolve(fs, arg, path, sizeof(path))) {
+                    if (!strcmp(path, SPEEDTEST_PATH))
+                        do_speedtest(fs, true);
+                    else
+                        do_stor(fs, path);
+                }
                 else
                     reply(fs, "550 Bad path.");
             } else if (!strcmp(line, "DELE")) {

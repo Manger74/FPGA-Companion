@@ -782,7 +782,7 @@ static void esp_cfg_done(tuh_xfer_t *xfer) {
     }
     d += d[0];
   }
-  usb_debugf("ESP: no bulk out endpoint found, using CDC writes");
+  usb_debugf("ESP: no bulk out endpoint in %u bytes, using CDC writes", (unsigned)xfer->actual_len);
 }
 #endif // CFG_TUH_API_EDPT_XFER
 
@@ -1352,8 +1352,10 @@ void tuh_cdc_mount_cb(uint8_t idx) {
   esp.ftdi = (vid == 0x0403);
 
 #if CFG_TUH_API_EDPT_XFER
-  // look up the bulk OUT endpoint for the faster multi packet transfers
-  if(!tuh_descriptor_get_configuration(itf_info.daddr, 0, esp_epbuf.cfg, sizeof(esp_epbuf.cfg),
+  // Look up the bulk OUT endpoint for the faster multi packet transfers. Don't
+  // ask for 256 bytes or more: with an ESP32-C3 that didn't return anything
+  // useful, maybe its USB controller only looks at the low byte of the length.
+  if(!tuh_descriptor_get_configuration(itf_info.daddr, 0, esp_epbuf.cfg, sizeof(esp_epbuf.cfg)-1,
                                        esp_cfg_done, itf_info.desc.bInterfaceNumber))
     usb_debugf("ESP: configuration request failed, using CDC writes");
 #endif

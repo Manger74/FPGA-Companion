@@ -139,6 +139,17 @@ atd darkforce-bbs.dyndns.org:1040
 atd bbs.retro32.com:1337
 ```
 
+## Network speed
+
+The FTP server prints the speed of each transfer on the debug console and how
+long it waited for the network and for the SD card. The file `/speedtest`
+measures the network alone, without using the card:
+
+```
+curl -o test.bin ftp://192.168.0.2/speedtest
+curl -T test.bin ftp://192.168.0.2/speedtest
+```
+
 ## NanoMig network card (nanoport)
 
 Pico builds (RP2040/RP2350) bridge the nanoport network card of the
