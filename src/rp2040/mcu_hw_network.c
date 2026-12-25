@@ -1933,7 +1933,7 @@ bool mcu_hw_wifi_connect(char *ssid, char *key) {
 
   wifi_apply_network_config();
 
-  debugf("WiFI: connect to %s/%s", ssid, key);
+  debugf("WiFI: connect to %s", ssid);
   
   if(!(network_status & NETWORK_STATUS_WIFI_AUTO))
     at_wifi_puts("Connecting...");

@@ -620,7 +620,7 @@ void mcu_hw_wifi_scan(void) {
 }
 
 void mcu_hw_wifi_connect(char *ssid, char *key) {
-  debugf("connecting '%s' '%s'", ssid, key);
+  debugf("connecting '%s'", ssid);
 
   static wifi_config_t wifi_configuration;
   strcpy((char*)wifi_configuration.sta.ssid,ssid);

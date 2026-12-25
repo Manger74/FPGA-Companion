@@ -626,7 +626,9 @@ static void inifile_config_dump(void) {
       while(val) {    
 	switch(cfg->type) {
 	case CONFIG_TYPE_STRING:
-	  ini_debugf("    %s", val->data.str);	
+	  // the log can be read by everyone in the network via telnet
+	  if(!strcasecmp(cfg->name, "pass")) ini_debugf("    ***");
+	  else                               ini_debugf("    %s", val->data.str);
 	  break;
 
 	case CONFIG_TYPE_CHOICE:
@@ -932,8 +934,11 @@ void inifile_config_read(void) {
 	  
 	  if(strlen(p))
 	    inifile_config_parse_line(p);
-	} else
+	} else {
+	  // the value may be a password
+	  if(strchr(buffer, '=')) *strchr(buffer, '=') = '\0';
 	  ini_debugf("Warning, skipping incomplete line '%s'", buffer);
+	}
       }
     }
     f_close(&fil);
