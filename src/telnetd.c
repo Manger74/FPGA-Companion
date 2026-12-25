@@ -23,7 +23,7 @@
 
 #define TELNET_PORT     23
 #if defined(PICO_RP2350)
-#define TEE_BUF_LEN     4096   /* keeps what happened before the client connected */
+#define TEE_BUF_LEN     32768  /* keeps what happened before the client connected */
 #else
 #define TEE_BUF_LEN     1024
 #endif

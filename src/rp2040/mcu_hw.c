@@ -65,6 +65,7 @@ CFG_TUH_MEM_SECTION struct {
 
 #ifdef ENABLE_USB_CORE1
 #include "usb_core1.h"
+#include "usb_recover.h"
 #endif
 
 TaskHandle_t pio_usb_task_handle = NULL;
@@ -113,6 +114,7 @@ static void pio_usb_task(__attribute__((unused)) void *parms) {
       configured = true;
       usb_core1_set_burst(inifile_config_get_int("usb", "burst", 1));
     }
+    usb_recover_poll();
     loops = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1)) ? 10 : 100;
 #else
     vTaskDelay(pdMS_TO_TICKS(1));

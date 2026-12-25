@@ -115,7 +115,7 @@ family_add_pico_pio_usb(${PROJECT})
 
 # PIO-USB on the second core with several bulk packets per frame
 if(TARGET_IS_RP2350)
-   target_sources(${PROJECT} PRIVATE usb_core1.c)
+   target_sources(${PROJECT} PRIVATE usb_core1.c usb_recover.c)
    target_compile_definitions(${PROJECT} PRIVATE ENABLE_USB_CORE1 PIO_USB_HOST_BULK_BURST=1)
 endif()
 

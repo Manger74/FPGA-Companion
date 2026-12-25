@@ -30,6 +30,7 @@ extern CFG_TUH_MEM_SECTION struct {
 #include "asix_host.h"
 #ifdef ENABLE_USB_CORE1
 #include "usb_core1.h"
+#include "usb_recover.h"
 #endif
 #ifdef ENABLE_NANOPORT
 #include "../nanoport.h"
@@ -1182,6 +1183,9 @@ static void esp_wifi_task(__attribute__((unused)) void *parms) {
   TickType_t last_stats = xTaskGetTickCount();
   TickType_t last_attach = xTaskGetTickCount();
   uint32_t attach_tries = 0;
+#ifdef ENABLE_USB_CORE1
+  int restarts = 0;      // of the USB device without getting an answer
+#endif
   esp_event_t ev;
 
   for(;;) {
@@ -1258,9 +1262,26 @@ static void esp_wifi_task(__attribute__((unused)) void *parms) {
       attach_tries++;
       debugf("ESP: not attached yet, retry %lu", (unsigned long)attach_tries);
       if(attach_tries % 3 == 0) esp.attach_reset = false;
+#ifdef ENABLE_USB_CORE1
+      // Seen after a cold start: the stick is mounted but never answers and
+      // can't be reset either, only plugging it in again helps. Do the same.
+      if(attach_tries % 3 == 1 && restarts < 5) {
+        tuh_itf_info_t itf_info = { 0 };
+        if(tuh_cdc_itf_get_info(esp.idx, &itf_info)) {
+          restarts++;
+          usb_recover_device(itf_info.daddr);
+          last_attach = xTaskGetTickCount();
+          continue;
+        }
+      }
+#endif
       esp_attach();
       last_attach = xTaskGetTickCount();
     }
+
+#ifdef ENABLE_USB_CORE1
+    if(esp.registered) restarts = 0;
+#endif
 
     // [esp] stats=1 in config.ini: diagnostic counters every 5s
     if(esp.registered && inifile_config_get_int("esp", "stats", 0) &&
