@@ -28,6 +28,9 @@ unsigned char mcu_hw_spi_tx_u08(unsigned char b);
 // bulk transfers, bytes are clocked back to back (rp2040 only)
 void mcu_hw_spi_tx_buffer(const unsigned char *buf, int len);
 void mcu_hw_spi_rx_buffer(unsigned char *buf, int len);
+#ifdef MISTLE_BOARD
+int mcu_hw_spi_tune(int khz, int ma);   // for tests, 0 = keep, returns the clock in kHz
+#endif
 void mcu_hw_spi_end(void);
 
 bool mcu_hw_hid_present(void);

@@ -27,6 +27,7 @@ void sdc_set_cwd(int drive, char *path);
 void sdc_set_default(int drive, const char *name);
 int sdc_mount_defaults(void);   // returns number of images not mounted
 bool sdc_wait_idle(void);
+void sdc_get_slips(unsigned long *rd, unsigned long *wr);   // SPI bit slips seen
 sdc_dir_entry_t *sdc_readdir_cfg(char **exts, const char *skip);
 bool sdc_cfg_name_ok(const char *name, char **exts);
 bool sdc_image_upload_in_progress(void);

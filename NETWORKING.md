@@ -150,6 +150,17 @@ curl -o test.bin ftp://192.168.0.2/speedtest
 curl -T test.bin ftp://192.168.0.2/speedtest
 ```
 
+On RP2040/RP2350 boards the FTP command `SITE SPI [kHz [mA]]` shows how many bit
+slips were seen on the SPI connection to the FPGA. It can also change the SPI
+clock and the drive strength of the pins until the next reset:
+
+```
+curl -Q "SITE SPI" -v ftp://192.168.0.2/
+curl -Q "SITE SPI 10000 2" -v ftp://192.168.0.2/
+```
+
+A sector of the SD card that was hit by a bit slip is transferred again.
+
 ## NanoMig network card (nanoport)
 
 Pico builds (RP2040/RP2350) bridge the nanoport network card of the

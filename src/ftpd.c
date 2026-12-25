@@ -30,6 +30,7 @@
 
 #include "debug.h"
 #include "sdc.h"
+#include "mcu_hw.h"
 
 #include "ftpd.h"
 
@@ -571,6 +572,17 @@ static void session(ftps_t *fs)
                 reply(fs, "211 End");
             } else if (!strcmp(line, "TYPE")) {
                 reply(fs, "200 Type set.");
+#ifdef MISTLE_BOARD
+            } else if (!strcmp(line, "SITE") && !strncasecmp(arg, "SPI", 3)) {
+                /* SITE SPI [kHz [mA]]: clock and drive strength of the SPI to
+                 * the FPGA until the next reset, and the bit slips seen */
+                int khz = 0, ma = 0;
+                unsigned long rd, wr;
+                sscanf(arg + 3, "%d %d", &khz, &ma);
+                khz = mcu_hw_spi_tune(khz, ma);
+                sdc_get_slips(&rd, &wr);
+                replyf(fs, "200 SPI %d kHz, bit slips: read %lu, write %lu", khz, rd, wr);
+#endif
             } else if (!strcmp(line, "NOOP")) {
                 reply(fs, "200 NOOP.");
             } else if (!strcmp(line, "PWD") || !strcmp(line, "XPWD")) {

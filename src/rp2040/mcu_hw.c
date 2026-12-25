@@ -279,6 +279,23 @@ void mcu_hw_spi_end() {
   xSemaphoreGive(sem);
 }
 
+// Change clock and pin drive strength (2, 4, 8 or 12 mA) at runtime. This is
+// meant to find out how much margin the wiring to the FPGA has.
+int mcu_hw_spi_tune(int khz, int ma) {
+  xSemaphoreTake(sem, portMAX_DELAY);
+  if(khz >= 1000 && khz <= 24000) spi_set_baudrate(SPI_BUS, khz * 1000);
+  if(ma == 2 || ma == 4 || ma == 8 || ma == 12) {
+    enum gpio_drive_strength d = (ma == 2) ? GPIO_DRIVE_STRENGTH_2MA : (ma == 4) ? GPIO_DRIVE_STRENGTH_4MA :
+      (ma == 8) ? GPIO_DRIVE_STRENGTH_8MA : GPIO_DRIVE_STRENGTH_12MA;
+    gpio_set_drive_strength(SPI_SCK_PIN, d);
+    gpio_set_drive_strength(SPI_TX_PIN, d);
+    gpio_set_drive_strength(SPI_CSN_PIN, d);
+  }
+  int cur = spi_get_baudrate(SPI_BUS) / 1000;
+  xSemaphoreGive(sem);
+  return cur;
+}
+
 unsigned char mcu_hw_spi_tx_u08(unsigned char b) {
   unsigned char retval;  spi_write_read_blocking(SPI_BUS, &b, &retval, 1);
   return retval;

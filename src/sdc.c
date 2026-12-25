@@ -86,6 +86,23 @@ static LBA_t clst2sect(DWORD clst) {
   return fs.database + (LBA_t)fs.csize * clst;
 }
 
+// SPI bit slips: on some boards the fpga occasionally misses or adds a clock of
+// the MCU, e.g. due to ringing on SCK. All further bits of the transaction are
+// then shifted. The fpga replies with a constant 0x01 after the data of a read
+// sector and while it receives a sector to write. That reads as something else
+// if the bits are shifted, so a slip is seen and the sector is sent again.
+#define SDC_SLIP_RETRIES 5
+static struct {
+  bool rd_supported, wr_supported;   // the core has given the expected reply before
+  unsigned long rd, wr;
+} sdc_slip;
+
+void sdc_get_slips(unsigned long *rd, unsigned long *wr) {
+  *rd = sdc_slip.rd;
+  *wr = sdc_slip.wr;
+}
+
+// buffer may be NULL: the sector is read and ignored
 int sdc_read_sector(unsigned long sector, unsigned char *buffer) {
   // check if sd card is still busy as it may
   // be reading a sector for the core. Forcing a MCU read
@@ -107,37 +124,113 @@ int sdc_read_sector(unsigned long sector, unsigned char *buffer) {
     return -1;
   }
 
+  for(int attempt=0;attempt<SDC_SLIP_RETRIES;attempt++) {
+    sdc_spi_begin();  
+    mcu_hw_spi_tx_u08(SPI_SDC_MCU_READ);
+    mcu_hw_spi_tx_u08((sector >> 24) & 0xff);
+    mcu_hw_spi_tx_u08((sector >> 16) & 0xff);
+    mcu_hw_spi_tx_u08((sector >> 8) & 0xff);
+    mcu_hw_spi_tx_u08(sector & 0xff);
+
+    // Wait for ready, bounded so a stalled fpga can't hang the mcu forever. The
+    // first reply still belongs to the sector number, then it is 0x01 (wait) or
+    // 0x00 (ready). Anything else is a bit slip.
+    unsigned char reply;
+    bool slip = false;
+    t0 = xTaskGetTickCount();
+    mcu_hw_spi_tx_u08(0);
+    while((reply = mcu_hw_spi_tx_u08(0))) {
+      if(reply != 0x01 && sdc_slip.rd_supported) {
+        slip = true;
+        break;
+      }
+      if((xTaskGetTickCount() - t0) > pdMS_TO_TICKS(SDC_READY_TIMEOUT_MS)) {
+        mcu_hw_spi_end();
+        sdc_debugf("SDC: read timeout on sector %lu", sector);
+        return -1;
+      }
+    }
+    if(slip) {
+      mcu_hw_spi_end();
+      sdc_slip.rd++;
+      sdc_debugf("SDC: SPI bit slip requesting sector %lu (%02x)", sector, reply);
+      continue;
+    }
+    // tell if this sector was slow, a slow card should show up in the log
+    // long before it runs into the timeout above
+    if((xTaskGetTickCount() - t0) > pdMS_TO_TICKS(SDC_SLOW_REPORT_MS))
+      sdc_debugf("read of sector %lu took %lu ms", sector,
+                 (unsigned long)((xTaskGetTickCount() - t0) * portTICK_PERIOD_MS));
+
+    // read 512 bytes sector data
+    for(int i=0;i<512;i++) {
+      unsigned char b = mcu_hw_spi_tx_u08(0);
+      if(buffer) buffer[i] = b;
+    }
+
+    // the fpga returns 0x01 after the last byte, see "bit slips" above
+    unsigned char end0 = mcu_hw_spi_tx_u08(0);
+    unsigned char end1 = mcu_hw_spi_tx_u08(0);
+    mcu_hw_spi_end();
+
+    if(end0 == 0x01 && end1 == 0x01) {
+      sdc_slip.rd_supported = true;
+      return 0;
+    }
+
+    sdc_slip.rd++;
+    sdc_debugf("SDC: SPI bit slip reading sector %lu (%02x %02x)", sector, end0, end1);
+  }
+
+  // a core that never gave the expected reply doesn't support this check
+  return sdc_slip.rd_supported ? -1 : 0;
+}
+
+// Send one sector to the fpga. Returns 0 if ok, -1 on timeout and 1 on a bit
+// slip. In the latter case the sector has either not been written at all or
+// (slip near the end) with wrong data, it has to be written again.
+static int sdc_send_sector(unsigned long sector, const unsigned char *buffer, bool check) {
+  bool slip = false;
+
   sdc_spi_begin();  
-  mcu_hw_spi_tx_u08(SPI_SDC_MCU_READ);
+  mcu_hw_spi_tx_u08(SPI_SDC_MCU_WRITE);
   mcu_hw_spi_tx_u08((sector >> 24) & 0xff);
   mcu_hw_spi_tx_u08((sector >> 16) & 0xff);
   mcu_hw_spi_tx_u08((sector >> 8) & 0xff);
   mcu_hw_spi_tx_u08(sector & 0xff);
 
+  // write sector data, the fpga replies 0x01 from the second byte on
+  for(int i=0;i<512;i++) {
+    unsigned char reply = mcu_hw_spi_tx_u08(buffer[i]);
+    if(check && i && reply != 0x01 && !slip) {
+      slip = true;
+      // The fpga writes the sector once it has got 512 bytes. Stop before that,
+      // the sector number may be wrong as well if the slip was in the header.
+      // Near the end it's too late: the next command would complete the sector.
+      if(i < 400) {
+        mcu_hw_spi_end();
+        return 1;
+      }
+    }
+  }
+
   // wait for ready, bounded so a stalled fpga can't hang the mcu forever
-  t0 = xTaskGetTickCount();
+  // and so a sector that never completes is reported instead of assumed ok
+  TickType_t t0 = xTaskGetTickCount();
   while(mcu_hw_spi_tx_u08(0)) {
-    if((xTaskGetTickCount() - t0) > pdMS_TO_TICKS(SDC_READY_TIMEOUT_MS)) {
+    if((xTaskGetTickCount() - t0) > pdMS_TO_TICKS(SDC_WRITE_TIMEOUT_MS)) {
       mcu_hw_spi_end();
-      sdc_debugf("SDC: read timeout on sector %lu", sector);
+      sdc_debugf("SDC: write timeout on sector %lu", sector);
       return -1;
     }
   }
-  // tell if this sector was slow, a slow card should show up in the log
-  // long before it runs into the timeout above
+  // tell if this sector was slow, see the read path
   if((xTaskGetTickCount() - t0) > pdMS_TO_TICKS(SDC_SLOW_REPORT_MS))
-    sdc_debugf("read of sector %lu took %lu ms", sector,
+    sdc_debugf("write of sector %lu took %lu ms", sector,
                (unsigned long)((xTaskGetTickCount() - t0) * portTICK_PERIOD_MS));
 
-  // read 512 bytes sector data
-  for(int i=0;i<512;i++) buffer[i] = mcu_hw_spi_tx_u08(0);
-
   mcu_hw_spi_end();
-
-  //  sdc_debugf("sector %ld", sector);
-  //  hexdump(buffer, 512);
-
-  return 0;
+  return slip ? 1 : 0;
 }
 
 int sdc_write_sector(unsigned long sector, const unsigned char *buffer) {
@@ -159,38 +252,35 @@ int sdc_write_sector(unsigned long sector, const unsigned char *buffer) {
     return -1;
   }
 
-  sdc_spi_begin();  
-  mcu_hw_spi_tx_u08(SPI_SDC_MCU_WRITE);
-  mcu_hw_spi_tx_u08((sector >> 24) & 0xff);
-  mcu_hw_spi_tx_u08((sector >> 16) & 0xff);
-  mcu_hw_spi_tx_u08((sector >> 8) & 0xff);
-  mcu_hw_spi_tx_u08(sector & 0xff);
-
-  // write sector data
-  for(int i=0;i<512;i++) mcu_hw_spi_tx_u08(buffer[i]);  
-
-  // wait for ready, bounded so a stalled fpga can't hang the mcu forever
-  // and so a sector that never completes is reported instead of assumed ok
-  t0 = xTaskGetTickCount();
-  while(mcu_hw_spi_tx_u08(0)) {
-    if((xTaskGetTickCount() - t0) > pdMS_TO_TICKS(SDC_WRITE_TIMEOUT_MS)) {
-      mcu_hw_spi_end();
-      sdc_debugf("SDC: write timeout on sector %lu", sector);
-      return -1;
+  int result = 1;
+  for(int attempt=0;attempt<SDC_SLIP_RETRIES && result == 1;attempt++) {
+    result = sdc_send_sector(sector, buffer, true);
+    if(!result) sdc_slip.wr_supported = true;
+    if(result == 1) {
+      sdc_slip.wr++;
+      sdc_debugf("SDC: SPI bit slip writing sector %lu", sector);
+      // After an incomplete write the fpga still waits for data and would take
+      // the next command as such. A read brings it back to idle.
+      if(sdc_read_sector(sector, NULL)) return -1;
     }
   }
-  // tell if this sector was slow, see the read path
-  if((xTaskGetTickCount() - t0) > pdMS_TO_TICKS(SDC_SLOW_REPORT_MS))
-    sdc_debugf("write of sector %lu took %lu ms", sector,
-               (unsigned long)((xTaskGetTickCount() - t0) * portTICK_PERIOD_MS));
-
-  mcu_hw_spi_end();
+  // a core that never gave the expected reply doesn't support this check
+  if(result == 1 && !sdc_slip.wr_supported)
+    result = sdc_send_sector(sector, buffer, false);
+  if(result) return -1;
 
 // the fpga reports a failed write in bit 0 of the status byte
 sdc_spi_begin();
 mcu_hw_spi_tx_u08(SPI_SDC_STATUS);
 status = mcu_hw_spi_tx_u08(0);
 mcu_hw_spi_end();
+if(status & 0x01) {
+  // read it again, a bit slip may look like an error
+  sdc_spi_begin();
+  mcu_hw_spi_tx_u08(SPI_SDC_STATUS);
+  status = mcu_hw_spi_tx_u08(0);
+  mcu_hw_spi_end();
+}
 if(status & 0x01) {
   sdc_debugf("SDC: write error on sector %lu", sector);
   return -1;
