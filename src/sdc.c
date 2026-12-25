@@ -612,7 +612,9 @@ static void image_send_chunk(int image, uint32_t len) {
   // don't send more bytes then left in file
   if(len > image_bytes2send[image]) len = image_bytes2send[image];
 
-  sdc_debugf("IMG %d: sending %lu of %lu", image, len, image_bytes2send[image]);
+  // only the first block, a kickstart would flood the log with a line per sector
+  if(image_bytes2send[image] == fil[MAX_DRIVES+image].obj.objsize)
+    sdc_debugf("IMG %d: sending %lu of %lu", image, len, image_bytes2send[image]);
 
   // read data from image file
   unsigned char buffer[len];

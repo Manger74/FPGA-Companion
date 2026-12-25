@@ -390,6 +390,14 @@ void mcu_hw_asix_start(void) {
 
 #define ESP_STATE_CONNECTED    2
 
+// ---- ESP32 boot ROM, see esptool ----
+#define ESP_ROM_SYNC           0x08
+#define ESP_ROM_WRITE_REG      0x09
+#define ESP_ROM_READ_REG       0x0a
+#define ESP_ROM_SECURITY_INFO  0x14
+#define ESP_ROM_CHIP_C3        5
+#define ESP_ROM_CHIP_S3        9
+
 // the rate both sides start with, see CFG_TUH_CDC_LINE_CODING_ON_ENUM
 #define ESP_BAUD_DEFAULT       921600
 #define ESP_BAUD_CONFIRM_MS    3000   // the ESP32 falls back if not confirmed
@@ -428,6 +436,8 @@ static struct {
   bool autoconnect;              // connect as set in config.ini once it's read
   bool attach_reset;             // a reset has been tried to wake the ESP32 up
   volatile uint8_t reset_state;  // ESP32 reset via DTR/RTS, run by the USB task
+  bool usb_jtag;                 // the USB interface built into the ESP32-C3 and S3
+  volatile uint8_t rom_op;       // awaited response of the boot ROM, 0 if none
   TickType_t reset_tick;
   volatile uint32_t link_ups;    // number of LINK_UP events
 
@@ -606,11 +616,29 @@ static void esp_rx_input(void *ctx) {
     pbuf_free(pb);
 }
 
+// A response of the boot ROM: 1 op size(2) value(4) data status(2 or 4). The
+// caller of esp_rom_command() gets everything from the value on.
+static void esp_rom_frame(const uint8_t *f, uint16_t len) {
+  bool done = false;
+  taskENTER_CRITICAL();
+  if(len >= 10 && f[0] == 0x01 && f[1] == esp.rom_op) {
+    esp.rsp_len = (len - 4 < esp.rsp_max) ? len - 4 : esp.rsp_max;
+    if(esp.rsp_len) memcpy(esp.rsp_buf, f + 4, esp.rsp_len);
+    esp.rom_op = 0;
+    done = true;
+  }
+  taskEXIT_CRITICAL();
+  if(done) xSemaphoreGive(esp.rsp_sem);
+}
+
 static void esp_rx_frame(const uint8_t *f, uint16_t len) {
   uint16_t crc = 0xffff;
   for(int i=0;i<len-2;i++) crc = esp_crc16(crc, f[i]);
-  if(crc != ((f[len-2] << 8) | f[len-1]))
-  { esp.st_rx_crc++; return; }   // corrupted, or e.g. the ESP32 boot ROM text
+  if(crc != ((f[len-2] << 8) | f[len-1])) {
+    if(esp.rom_op) esp_rom_frame(f, len);
+    else           esp.st_rx_crc++;   // corrupted, or e.g. the ESP32 boot ROM text
+    return;
+  }
   esp.last_rx = xTaskGetTickCount();
 
   const uint8_t *p = f + 1;
@@ -712,6 +740,7 @@ static void esp_baud_cb(tuh_xfer_t *xfer) {
 
 // Resets the ESP32 via the usual auto reset circuit of the ESP32 boards:
 // RTS asserted alone pulls EN low, both asserted keep EN and GPIO0 high.
+#define ESP_RESET_TO_ROM  10     // first state of the sequence that starts the boot ROM
 static void esp_reset_poll(uint8_t idx) {
   switch(esp.reset_state) {
   case 1:   // EN low
@@ -727,6 +756,22 @@ static void esp_reset_poll(uint8_t idx) {
                                       esp_line_state_cb, 0))
       esp.reset_state = 0;
     break;
+
+  default: {
+    // The USB interface of the ESP32-C3 and S3 has no such circuit but looks at
+    // the changes of both lines. This starts the boot ROM and makes it wait for
+    // commands, the same way as esptool does it.
+    static const struct { uint8_t lines; uint8_t ms; } seq[] = {
+      { 0, 100 }, { CDC_CONTROL_LINE_STATE_DTR, 100 },
+      { CDC_CONTROL_LINE_STATE_DTR | CDC_CONTROL_LINE_STATE_RTS, 0 },
+      { CDC_CONTROL_LINE_STATE_RTS, 100 }, { 0, 0 } };
+    uint8_t step = esp.reset_state - ESP_RESET_TO_ROM;
+    if((!step || xTaskGetTickCount() - esp.reset_tick >= pdMS_TO_TICKS(seq[step-1].ms)) &&
+       tuh_cdc_set_control_line_state(idx, seq[step].lines, esp_line_state_cb, 0)) {
+      esp.reset_tick = xTaskGetTickCount();
+      esp.reset_state = (step + 1 < (int)(sizeof(seq)/sizeof(seq[0]))) ? esp.reset_state + 1 : 0;
+    }
+  } break;
   }
 }
 
@@ -881,6 +926,105 @@ static int esp_command(uint8_t cmd, const uint8_t *args, uint16_t alen,
   if(rsp_len && ret >= 0) *rsp_len = esp.rsp_len;
   xSemaphoreGive(esp.cmd_mutex);
   return ret;
+}
+
+// Sends a command to the boot ROM of the ESP32. rsp gets the value (4 bytes) and
+// the data of the response. Returns the length of both or -1 without a response.
+static int esp_rom_command(uint8_t op, const uint8_t *data, uint16_t dlen,
+                           uint8_t *rsp, uint16_t rsp_max, uint32_t timeout_ms) {
+  if(esp.idx < 0 || xSemaphoreTake(esp.cmd_mutex, pdMS_TO_TICKS(20000)) != pdTRUE) return -1;
+
+  xSemaphoreTake(esp.rsp_sem, 0);
+  taskENTER_CRITICAL();
+  esp.rsp_buf = rsp;
+  esp.rsp_max = rsp_max;
+  esp.rsp_len = 0;
+  esp.rom_op = op;
+  taskEXIT_CRITICAL();
+
+  // 0 op size(2) checksum(4) data, the checksum is only used for flash and ram data
+  uint8_t hdr[8] = { 0, op, dlen, dlen >> 8 };
+  int ret = -1;
+  if(xSemaphoreTake(esp.tx_mutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
+    bool room = xStreamBufferSpacesAvailable(esp.tx_stream) >= 2 + 2 * (sizeof(hdr) + dlen);
+    if(room) {
+      esp_slip_tx_t s = { .write = true };
+      esp_tx_raw(&s, ESP_SLIP_END);
+      esp_tx_data(&s, hdr, sizeof(hdr), false);
+      esp_tx_data(&s, data, dlen, false);
+      esp_tx_raw(&s, ESP_SLIP_END);
+      if(s.fill) xStreamBufferSend(esp.tx_stream, s.buf, s.fill, 0);
+    }
+    xSemaphoreGive(esp.tx_mutex);
+    if(room && xSemaphoreTake(esp.rsp_sem, pdMS_TO_TICKS(timeout_ms)) == pdTRUE)
+      ret = esp.rsp_len;
+  }
+
+  taskENTER_CRITICAL();
+  esp.rom_op = 0;                    // ignore a response after the timeout
+  esp.rsp_max = 0;
+  taskEXIT_CRITICAL();
+  xSemaphoreGive(esp.cmd_mutex);
+  return ret;
+}
+
+static bool esp_rom_write(uint32_t addr, uint32_t value, uint32_t mask) {
+  const uint32_t a[4] = { addr, value, mask, 0 };
+  uint8_t rsp[8];
+  return esp_rom_command(ESP_ROM_WRITE_REG, (const uint8_t*)a, sizeof(a), rsp, sizeof(rsp), 300) >= 5 && !rsp[4];
+}
+
+// Restarts an ESP32-C3 or S3 that doesn't answer, even if a reset via USB has no
+// effect. That one doesn't read the strapping pins again: if these had a wrong
+// level while the power came up, the ESP32 never starts its firmware until it's
+// unplugged. The reset by its RTC watchdog does. Only the boot ROM can be told to
+// trigger it, so that is started first. Same as esptool's "watchdog-reset".
+static bool esp_rom_restart(void) {
+  static const uint8_t sync[36] = { 0x07, 0x07, 0x12, 0x20, [4 ... 35] = 0x55 };
+  uint8_t rsp[4 + 24];
+
+  // it may be waiting for commands already
+  bool found = false;
+  for(int pass=0;pass<2 && !found && esp.idx >= 0;pass++) {
+    if(pass) {
+      esp.reset_state = ESP_RESET_TO_ROM;
+      for(int i=0;i<100 && esp.reset_state && esp.idx >= 0;i++) vTaskDelay(pdMS_TO_TICKS(10));
+      if(esp.reset_state) debugf("ESP: DTR/RTS can't be set");
+      vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    for(int i=0;i<4 && !found;i++)
+      found = esp_rom_command(ESP_ROM_SYNC, sync, sizeof(sync), NULL, 0, 150) >= 0;
+    if(found) debugf("ESP: boot ROM answers%s", pass ? " after reset" : ", firmware not started");
+  }
+  if(!found) {
+    debugf("ESP: boot ROM doesn't answer either");
+    return false;
+  }
+  vTaskDelay(pdMS_TO_TICKS(50));     // it sends several responses to SYNC
+
+  // value(4) flags(4) crypt_cnt(1) key_purposes(7) chip_id(4) api_version(4)
+  uint8_t chip = 0;
+  if(esp_rom_command(ESP_ROM_SECURITY_INFO, NULL, 0, rsp, sizeof(rsp), 300) >= 20) chip = rsp[16];
+  if(chip != ESP_ROM_CHIP_C3 && chip != ESP_ROM_CHIP_S3) {
+    debugf("ESP: unknown chip %d", chip);
+    return false;
+  }
+
+  // GPIO_STRAP_REG: levels of the strapping pins when the power came up
+  static const uint32_t strap_reg = 0x60004038;
+  if(esp_rom_command(ESP_ROM_READ_REG, (const uint8_t*)&strap_reg, 4, rsp, sizeof(rsp), 300) >= 4)
+    debugf("ESP: ESP32-%s, strapping %02x%02x", chip == ESP_ROM_CHIP_C3 ? "C3" : "S3", rsp[1], rsp[0]);
+
+  // registers of the RTC watchdog
+  const uint32_t cfg0 = (chip == ESP_ROM_CHIP_C3) ? 0x60008090 : 0x60008098;
+  const uint32_t protect = (chip == ESP_ROM_CHIP_C3) ? 0x600080a8 : 0x600080b0;
+  const uint32_t option1 = (chip == ESP_ROM_CHIP_C3) ? 0x600080f4 : 0x6000812c;
+  bool ok = esp_rom_write(option1, 0, 1) &&              // don't force the boot ROM again
+    esp_rom_write(protect, 0x50d83aa1, 0xffffffff) &&    // unlock
+    esp_rom_write(cfg0 + 4, 2000, 0xffffffff);           // timeout
+  if(ok) esp_rom_write(cfg0, (1u << 31) | (5 << 28) | (1 << 8) | 2, 0xffffffff);
+  debugf("ESP: watchdog reset%s", ok ? "" : " failed");
+  return ok;
 }
 
 // returns the link state of the ESP32 or -1, ssid (33 bytes) if connected
@@ -1186,6 +1330,7 @@ static void esp_wifi_task(__attribute__((unused)) void *parms) {
 #ifdef ENABLE_USB_CORE1
   int restarts = 0;      // of the USB device without getting an answer
 #endif
+  int rom_tries = 0;     // esp_rom_restart() without getting an answer
   esp_event_t ev;
 
   for(;;) {
@@ -1261,11 +1406,11 @@ static void esp_wifi_task(__attribute__((unused)) void *parms) {
        xTaskGetTickCount() - last_attach >= pdMS_TO_TICKS(3000)) {
       attach_tries++;
       debugf("ESP: not attached yet, retry %lu", (unsigned long)attach_tries);
-      if(attach_tries % 3 == 0) esp.attach_reset = false;
+      bool rom_restart = esp.usb_jtag && (rom_tries < 3 || attach_tries % 10 == 0);
+      if(attach_tries % 3 == 0 && !rom_restart) esp.attach_reset = false;
 #ifdef ENABLE_USB_CORE1
-      // Seen after a cold start: the stick is mounted but never answers and
-      // can't be reset either, only plugging it in again helps. Do the same.
-      if(attach_tries % 3 == 1 && restarts < 5) {
+      // the last resort is to do the same as if it was plugged in again
+      if(attach_tries % 3 == 1 && !rom_restart && restarts < 5) {
         tuh_itf_info_t itf_info = { 0 };
         if(tuh_cdc_itf_get_info(esp.idx, &itf_info)) {
           restarts++;
@@ -1275,13 +1420,22 @@ static void esp_wifi_task(__attribute__((unused)) void *parms) {
         }
       }
 #endif
+      // Seen after a cold start: the stick is mounted but never answers and
+      // the reset doesn't help, only plugging it in again does
       esp_attach();
+      if(esp.idx >= 0 && !esp.registered && rom_restart) {
+        rom_tries++;
+        esp_rom_restart();
+      }
       last_attach = xTaskGetTickCount();
     }
 
+    if(esp.registered) {
+      rom_tries = 0;
 #ifdef ENABLE_USB_CORE1
-    if(esp.registered) restarts = 0;
+      restarts = 0;
 #endif
+    }
 
     // [esp] stats=1 in config.ini: diagnostic counters every 5s
     if(esp.registered && inifile_config_get_int("esp", "stats", 0) &&
@@ -1371,6 +1525,7 @@ void tuh_cdc_mount_cb(uint8_t idx) {
   tuh_vid_pid_get(itf_info.daddr, &vid, &pid);
   usb_debugf("ESP: adapter %04x:%04x", vid, pid);
   esp.ftdi = (vid == 0x0403);
+  esp.usb_jtag = (vid == 0x303a && pid == 0x1001);
 
 #if CFG_TUH_API_EDPT_XFER
   // Look up the bulk OUT endpoint for the faster multi packet transfers. Don't
