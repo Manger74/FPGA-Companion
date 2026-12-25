@@ -25,7 +25,7 @@
 #if defined(PICO_RP2350)
 #define TEE_BUF_LEN     32768  /* keeps what happened before the client connected */
 #else
-#define TEE_BUF_LEN     1024
+#define TEE_BUF_LEN     512    /* the RP2040 is short of ram */
 #endif
 #define SHELL_COMMAND_LEN 256
 #define TELNETD_STACK_WORDS 768
