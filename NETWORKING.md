@@ -141,6 +141,10 @@ atd bbs.retro32.com:1337
 
 ## Network speed
 
+The root of the FTP server shows one directory per storage device: `SD-Card`
+and, while a USB drive is plugged in, `USB-Drive`. Both can be read and written.
+Files that are in use as a disk or ROM image are protected.
+
 The FTP server prints the speed of each transfer on the debug console and how
 long it waited for the network and for the SD card. The file `/speedtest`
 measures the network alone, without using the card:

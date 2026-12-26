@@ -2005,13 +2005,19 @@ static void menu_task(__attribute__((unused)) void *parms) {
 
       static FATFS usb_fs;
       FRESULT fres;
-      if ( (fres = f_mount(&usb_fs, "/usb", 1)) != FR_OK ) menu_debugf("/usb mount failed: %d", fres);
+      sdc_lock();     // the FTP server may be using the file system
+      fres = f_mount(&usb_fs, "/usb", 1);
+      sdc_unlock();
+      if (fres != FR_OK) menu_debugf("/usb mount failed: %d", fres);
       else {
 	menu_debugf("/usb mounted");
 	menu_draw_dialog("USB", "A USB mass storage device has been detected!");
       }
     } else if(cmd == MENU_EVENT_USB_UMOUNTED) {
-      if (f_unmount("/usb") != FR_OK )	menu_debugf("/usb unmount failed");
+      sdc_lock();
+      FRESULT fres = f_unmount("/usb");
+      sdc_unlock();
+      if (fres != FR_OK)		menu_debugf("/usb unmount failed");
       else	                        menu_debugf("/usb unmounted");
       menu_draw_dialog("USB", "A USB mass storage device has been removed!");
     }

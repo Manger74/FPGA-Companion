@@ -22,6 +22,7 @@
 #include "task.h"
 
 #include "../debug.h"
+#include "../mcu_hw.h"
 #include "usb_recover.h"
 
 #define CHECK_MS         2000   // between two checks of all ports
@@ -188,11 +189,16 @@ void usb_recover_poll(void) {
     if(!expected)
       next_port();
     else if(age >= pdMS_TO_TICKS(UMOUNT_MS)) {
-      // as if the hub has been unplugged and plugged in again
-      usb_debugf("USB: no effect, restarting all devices");
       expected = 0;
-      hcd_event_device_remove(BOARD_TUH_RHPORT, false);
-      hcd_event_device_attach(BOARD_TUH_RHPORT, false);
+      if(mcu_hw_usb_msc_present())
+	// a file may just be written to the drive
+	usb_debugf("USB: no effect, not restarting all devices because of the USB drive");
+      else {
+	// as if the hub has been unplugged and plugged in again
+	usb_debugf("USB: no effect, restarting all devices");
+	hcd_event_device_remove(BOARD_TUH_RHPORT, false);
+	hcd_event_device_attach(BOARD_TUH_RHPORT, false);
+      }
       next_port();
     }
     break;

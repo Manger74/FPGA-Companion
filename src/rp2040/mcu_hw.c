@@ -423,6 +423,7 @@ static void ws_led_timer(__attribute__((unused)) TimerHandle_t pxTimer) {
 static int msc_dev_addr = -1;
 static volatile bool msc_busy = 0;
 static volatile bool msc_ok = 0;
+static SemaphoreHandle_t msc_done = NULL;   // given at the end of a transfer
 
 #define MSC_TIMEOUT_MS 3000
 
@@ -430,11 +431,14 @@ static bool disk_io_complete(uint8_t dev_addr, tuh_msc_complete_data_t const * c
   (void) dev_addr;
   msc_ok = cb_data->csw->status == MSC_CSW_STATUS_PASSED;
   msc_busy = 0;
+  if(msc_done) xSemaphoreGive(msc_done);
   return true;
 }
 
 // wait for a submitted transfer. If the pio task is not running, then
-// actively call the usb host task handler. TinyUSB does not invoke the
+// actively call the usb host task handler. Otherwise sleep: the FTP server and
+// the menu have a higher priority than lwIP and the nanoport bridge, so the
+// network would stand still during each access. TinyUSB does not invoke the
 // completion callback if the transfer fails early, so a timeout and the
 // unmount callback end the wait as well. After a timeout msc_busy stays
 // set, so no new transfer is started until the old one is resolved.
@@ -443,7 +447,9 @@ static int msc_wait(const char *op, int sector) {
   while(msc_busy && msc_dev_addr >= 0) {
     if(!pio_usb_task_handle)
       tuh_task();
-    if(xTaskGetTickCount() - start > pdMS_TO_TICKS(MSC_TIMEOUT_MS)) {
+    else if(msc_done)
+      xSemaphoreTake(msc_done, pdMS_TO_TICKS(100));
+    if(msc_busy && xTaskGetTickCount() - start > pdMS_TO_TICKS(MSC_TIMEOUT_MS)) {
       usb_debugf("MSC %s timeout on sector %d", op, sector);
       return -1;
     }
@@ -459,6 +465,7 @@ static int msc_wait(const char *op, int sector) {
 int mcu_hw_usb_sector_read(void *buffer, int sector, int count) {
   if(msc_dev_addr < 0 || msc_busy) return -1;
 
+  if(msc_done) xSemaphoreTake(msc_done, 0);
   msc_ok = 0;
   msc_busy = 1;
   if(!tuh_msc_read10(msc_dev_addr, 0, buffer, sector, count, disk_io_complete, 0)) {
@@ -471,6 +478,7 @@ int mcu_hw_usb_sector_read(void *buffer, int sector, int count) {
 int mcu_hw_usb_sector_write(const void *buffer, int sector, int count) {
   if(msc_dev_addr < 0 || msc_busy) return -1;
 
+  if(msc_done) xSemaphoreTake(msc_done, 0);
   msc_ok = 0;
   msc_busy = 1;
   if(!tuh_msc_write10(msc_dev_addr, 0, buffer, sector, count, disk_io_complete, 0)) {
@@ -515,6 +523,7 @@ void tuh_msc_umount_cb(uint8_t dev_addr) {
   if(msc_dev_addr == dev_addr) {
     msc_dev_addr = -1;   
     msc_busy = 0;          // a pending transfer will never complete
+    if(msc_done) xSemaphoreGive(msc_done);
     menu_notify(MENU_EVENT_USB_UMOUNTED);
   }
 }
@@ -709,6 +718,9 @@ void mcu_hw_init(void) {
   };
   tusb_init(BOARD_TUD_RHPORT, &dev_init);
 #endif
+
+  static StaticSemaphore_t msc_done_buf;
+  msc_done = xSemaphoreCreateBinaryStatic(&msc_done_buf);
 
   xTaskCreate(pio_usb_task, "usb_task", 2048, NULL, configMAX_PRIORITIES, &pio_usb_task_handle);
 
