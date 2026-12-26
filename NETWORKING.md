@@ -41,7 +41,9 @@ For this the USB host runs on the second core (`src/rp2040/usb_core1.c`).
 If a USB device has trouble with that, `burst=0` limits it to one packet
 per millisecond. The transmit power of the dongle can be set with
 `txpower` (2 to 21 dBm). Many ESP32-C3 Super Mini boards don't connect at
-full power, their firmware uses 8.5 dBm if nothing is set here:
+full power, their firmware uses 8.5 dBm if nothing is set here. If there is no
+connection after 20 seconds, the Companion tries 13 and 17 dBm as well. With a
+fixed value it always uses that one:
 
 ```
 [usb]

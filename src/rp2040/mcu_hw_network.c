@@ -979,13 +979,14 @@ static bool esp_rom_write(uint32_t addr, uint32_t value, uint32_t mask) {
 // level while the power came up, the ESP32 never starts its firmware until it's
 // unplugged. The reset by its RTC watchdog does. Only the boot ROM can be told to
 // trigger it, so that is started first. Same as esptool's "watchdog-reset".
-static bool esp_rom_restart(void) {
+// Without may_reset only an ESP32 that is waiting in its boot ROM is restarted.
+static bool esp_rom_restart(bool may_reset) {
   static const uint8_t sync[36] = { 0x07, 0x07, 0x12, 0x20, [4 ... 35] = 0x55 };
   uint8_t rsp[4 + 24];
 
   // it may be waiting for commands already
   bool found = false;
-  for(int pass=0;pass<2 && !found && esp.idx >= 0;pass++) {
+  for(int pass=0;pass<(may_reset?2:1) && !found && esp.idx >= 0;pass++) {
     if(pass) {
       esp.reset_state = ESP_RESET_TO_ROM;
       for(int i=0;i<100 && esp.reset_state && esp.idx >= 0;i++) vTaskDelay(pdMS_TO_TICKS(10));
@@ -997,7 +998,7 @@ static bool esp_rom_restart(void) {
     if(found) debugf("ESP: boot ROM answers%s", pass ? " after reset" : ", firmware not started");
   }
   if(!found) {
-    debugf("ESP: boot ROM doesn't answer either");
+    if(may_reset) debugf("ESP: boot ROM doesn't answer either");
     return false;
   }
   vTaskDelay(pdMS_TO_TICKS(50));     // it sends several responses to SYNC
@@ -1027,8 +1028,10 @@ static bool esp_rom_restart(void) {
   return ok;
 }
 
-// returns the link state of the ESP32 or -1, ssid (33 bytes) if connected
-static int esp_get_status(char *ssid) {
+// returns the link state of the ESP32 or -1, ssid (33 bytes) if connected.
+// detail is the signal in dBm if connected, otherwise the reason (802.11 or
+// 200 and up from esp-idf) why the last attempt failed, 0 if none did
+static int esp_get_status(char *ssid, int *detail) {
   uint8_t s[48];
   uint16_t len;
   ssid[0] = '\0';
@@ -1040,7 +1043,9 @@ static int esp_get_status(char *ssid) {
   if(s[0] == ESP_STATE_CONNECTED && len >= 11 && s[10] <= 32 && len >= 11 + s[10]) {
     memcpy(ssid, s + 11, s[10]);
     ssid[s[10]] = '\0';
-  }
+    if(detail) *detail = (int8_t)s[8];
+  } else if(detail)
+    *detail = (len >= 12 && s[10] <= 32 && len >= 12 + s[10]) ? s[11 + s[10]] : 0;
   return s[0];
 }
 
@@ -1170,8 +1175,16 @@ static void esp_set_link(bool up) {
   UNLOCK_TCPIP_CORE();
 }
 
+// see esp_watch_poll()
+static struct {
+  bool active;
+  uint8_t checks, tries;
+  TickType_t last;
+} esp_watch;
+
 static void esp_detach(void) {
   esp.autoconnect = false;
+  esp_watch.active = false;
   if(!esp.registered) return;
 
   debugf("ESP: removing network interface");
@@ -1251,12 +1264,50 @@ static void esp_attach(void) {
 
   // the ESP32 keeps its connection while this side reboots
   char ssid[33];
-  if(esp_get_status(ssid) == ESP_STATE_CONNECTED) {
+  if(esp_get_status(ssid, NULL) == ESP_STATE_CONNECTED) {
     debugf("ESP: is connected to '%s'", ssid);
     esp_set_link(true);
   }
 
   esp.autoconnect = true;
+}
+
+// The ESP32 waits longer and longer between its attempts to connect, up to 15s,
+// and doesn't report failed ones. So look after it: log what's wrong and start
+// over every 20s. Unless it's set in config.ini, the transmit power is changed
+// as well: many boards with a small antenna only connect at a low one, others
+// are too far away for that.
+#define ESP_CONNECT_CHECK_MS  5000
+#define ESP_CONNECT_CHECKS    4       // until it starts over
+static void esp_watch_start(void) {
+  esp_watch.active = true;
+  esp_watch.checks = esp_watch.tries = 0;
+  esp_watch.last = xTaskGetTickCount();
+}
+
+static void esp_watch_poll(void) {
+  if(!esp_watch.active || xTaskGetTickCount() - esp_watch.last < pdMS_TO_TICKS(ESP_CONNECT_CHECK_MS)) return;
+  esp_watch.last = xTaskGetTickCount();
+
+  char ssid[33];
+  int detail = 0;
+  int state = esp_get_status(ssid, &detail);
+  if(state == ESP_STATE_CONNECTED) {
+    debugf("ESP: WiFi signal %d dBm", detail);
+    esp_watch.active = false;
+    return;
+  }
+  debugf("ESP: WiFi not connected yet, state %d, reason %d", state, detail);
+  if(state < 0 || ++esp_watch.checks < ESP_CONNECT_CHECKS) return;
+  esp_watch.checks = 0;
+
+  if(!inifile_config_get_int("esp", "txpower", 0)) {
+    static const uint8_t power[] = { 34, 52, 68 };   // 0.25 dBm, starts at 8.5 dBm
+    uint8_t p = power[++esp_watch.tries % sizeof(power)];
+    if(esp_command(ESP_CMD_SET_TX_POWER, &p, 1, NULL, 0, NULL, 1000) == ESP_ST_OK)
+      debugf("ESP: trying again at %d.%d dBm", p / 4, (p % 4) * 10 / 4);
+  }
+  esp_connect_start(inifile_config_get_str("wifi", "ssid"), inifile_config_get_str("wifi", "pass"));
 }
 
 // connect as set in config.ini, the ESP32 retries in the background
@@ -1281,7 +1332,7 @@ static void esp_autoconnect(void) {
 
   // CONNECT drops the link first, so don't reconnect needlessly
   char cur[33];
-  if(esp_get_status(cur) == ESP_STATE_CONNECTED && !strcmp(cur, ssid)) {
+  if(esp_get_status(cur, NULL) == ESP_STATE_CONNECTED && !strcmp(cur, ssid)) {
     debugf("ESP: already connected to '%s'", ssid);
     return;
   }
@@ -1289,6 +1340,7 @@ static void esp_autoconnect(void) {
   debugf("ESP: connecting to WiFi '%s'", ssid);
   if(esp_connect_start(ssid, inifile_config_get_str("wifi", "pass")) != ESP_ST_OK)
     debugf("ESP: connect failed");
+  esp_watch_start();
 }
 
 // Diagnostics, every 5s on the debug console (also via telnet) if [esp]
@@ -1338,10 +1390,14 @@ static void esp_wifi_task(__attribute__((unused)) void *parms) {
       switch(ev.type) {
       case ESP_EV_MOUNT:
         esp_detach();          // the old one, if unplugged and replugged quickly
-        esp.attach_reset = false;
         attach_tries = 0;
-        last_attach = xTaskGetTickCount();
+        // The built-in USB interface often waits in the boot ROM after power up.
+        // Check that at once, a normal reset doesn't help then
+        esp.attach_reset = esp.usb_jtag;
         esp_attach();
+        if(esp.usb_jtag && !esp.registered && esp.idx >= 0 && !esp_rom_restart(false))
+          esp.attach_reset = false;
+        last_attach = xTaskGetTickCount();
         break;
 
       case ESP_EV_UMOUNT:
@@ -1425,7 +1481,7 @@ static void esp_wifi_task(__attribute__((unused)) void *parms) {
       esp_attach();
       if(esp.idx >= 0 && !esp.registered && rom_restart) {
         rom_tries++;
-        esp_rom_restart();
+        esp_rom_restart(true);
       }
       last_attach = xTaskGetTickCount();
     }
@@ -1436,6 +1492,8 @@ static void esp_wifi_task(__attribute__((unused)) void *parms) {
       restarts = 0;
 #endif
     }
+
+    if(esp.registered) esp_watch_poll();
 
     // [esp] stats=1 in config.ini: diagnostic counters every 5s
     if(esp.registered && inifile_config_get_int("esp", "stats", 0) &&
@@ -1589,6 +1647,7 @@ static bool esp_wifi_connect(char *ssid, char *key) {
   debugf("ESP: connect to %s", ssid);
   at_wifi_puts("Connecting...");
 
+  esp_watch.active = false;   // the user takes over
   // the ESP32 drops an existing link first, so wait for a new LINK_UP
   uint32_t link_ups = esp.link_ups;
   bool ok = (esp_connect_start(ssid, key) == ESP_ST_OK);
