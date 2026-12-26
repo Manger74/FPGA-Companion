@@ -55,13 +55,23 @@
 
 #define np_debugf(a, ...)  debugf("\033[0;35mNET: " a "\033[0m", ##__VA_ARGS__)
 
+#ifndef PICO_RP2350
+#define PICO_RP2350    0
+#endif
+
 #define NP_MAX_FRAME   1518   // without FCS
 #define NP_MIN_FRAME   14
 // frames buffered for the Amiga (power of two)
-#if PICO_RP2350
+#if PICO_RP2350 || defined(BL616)
 #define NP_RXQ         16
 #else
 #define NP_RXQ         4      // the RP2040 is short of ram
+#endif
+// the BL616 has no pbuf pool
+#ifdef BL616
+#define NP_PBUF_RX     PBUF_RAM
+#else
+#define NP_PBUF_RX     PBUF_POOL
 #endif
 #define NP_STACK       2048   // words, large enough for frames looped back into lwIP
 
@@ -217,7 +227,7 @@ static err_t np_netif_linkoutput(struct netif *netif, struct pbuf *p) {
 
 // hand an unmodified frame of the Amiga to the Companion's own stack
 static void np_loopback(const uint8_t *f, int len) {
-  struct pbuf *p = pbuf_alloc(PBUF_RAW, len, PBUF_POOL);
+  struct pbuf *p = pbuf_alloc(PBUF_RAW, len, NP_PBUF_RX);
   if(!p) return;
   pbuf_take(p, f, len);
   if(np_orig_input(p, np_netif) != ERR_OK) pbuf_free(p);
@@ -386,6 +396,11 @@ static void np_task(__attribute__((unused)) void *parms) {
     // are retried after 2ms, everything else is checked every 500ms
     bool waiting = np_rxq_wr != np_rxq_rd;
     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(waiting ? 2 : 500));
+
+#if defined(BL616) && defined(ENABLE_JTAG)
+    // some boards use the same pins for SPI and JTAG
+    if(mcu_hw_jtag_is_active()) continue;
+#endif
 
     if(!np_status(st)) {
       if(present) np_debugf("core has no nanoport");

@@ -87,8 +87,17 @@ void sntp_set_system_time(uint32_t sec);
 #define MEMP_NUM_REASSDATA            LWIP_MIN((IP_REASS_MAX_PBUFS), 5)
 
 #define TCP_MSS                       (1500 - 40)
+#ifdef CONFIG_WIFI6
 #define TCP_WND                       (2 * MAC_RXQ_DEPTH * TCP_MSS)
 #define TCP_SND_BUF                   (4 * MAC_TXQ_DEPTH * TCP_MSS)
+#else
+/* Received and sent data both live in the small lwIP heap (MEM_SIZE). One
+   connection must not be able to use it up, or no more frames are received. */
+#define TCP_WND                       (8 * TCP_MSS)
+#define TCP_SND_BUF                   (8 * TCP_MSS)
+/* one per frame received from the esp_wifi adapter */
+#define MEMP_NUM_TCPIP_MSG_API        32
+#endif
 
 #define TCP_QUEUE_OOSEQ               1
 #define MEMP_NUM_TCP_SEG              ((4 * TCP_SND_BUF) / TCP_MSS)
@@ -106,7 +115,7 @@ void sntp_set_system_time(uint32_t sec);
 #define MEM_SIZE LWIP_HEAP_SIZE
 #elif !defined(CONFIG_WIFI6)
 /* Without WIFI6 the WRAM region is 64 KB and lwIP heap + pools must fit in it */
-#define MEM_SIZE (32 * 1024)
+#define MEM_SIZE (40 * 1024)
 #else
 #if MEM_MIN > 8192
 #define MEM_SIZE MEM_MIN

@@ -14,6 +14,15 @@ The BL616 additionally supports USB Ethernet dongles based on the
 Asix AX88772 and the Realtek RTL8152. These can be used to connect
 to a wired network.
 
+The integrated BL616 of the Tang Nano 20k, Primer 25k and Mega 138k Pro is
+built without its own Wifi. These builds support an
+[ESP-Wifi](https://github.com/MiSTle-Dev/esp_wifi) dongle on USB instead
+(`src/bl616/esp_wifi.c`), preferably an ESP32-C3 or ESP32-S3 whose USB port is
+connected directly to the chip (see below). `txpower` and `stats` in the
+`[esp]` section work as described there, `esp_baud` and `burst` are not needed.
+They also include the bridge for the NanoMig network card (nanoport), which
+works with the ESP-Wifi dongle and the USB Ethernet dongles.
+
 ### ESP32
 
 The ESP32 comes with Wifi integrated. It does not support any USB

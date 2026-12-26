@@ -76,6 +76,9 @@
 #include "timers.h"
 #include "bflb_irq.h"
 #include "../at_wifi.h"
+#ifdef ENABLE_ESP_WIFI
+#include "esp_wifi.h"
+#endif
 #include <time.h>
 
 //#define DEBUG_JTAG
@@ -1351,6 +1354,15 @@ unsigned char mcu_hw_spi_tx_u08(unsigned char b) {
   return bflb_spi_poll_send(spi_dev, b);
 }
 
+// bulk transfers, bytes are clocked back to back
+void mcu_hw_spi_tx_buffer(const unsigned char *buf, int len) {
+  bflb_spi_poll_exchange(spi_dev, buf, NULL, len);
+}
+
+void mcu_hw_spi_rx_buffer(unsigned char *buf, int len) {
+  bflb_spi_poll_exchange(spi_dev, NULL, buf, len);
+}
+
 void mcu_hw_spi_end(void) {
   bflb_gpio_set(gpio, SPI_PIN_CSN);
   xSemaphoreGive(spi_sem);
@@ -1839,7 +1851,8 @@ enum network_interface {
   NETWORK_INTERFACE_NONE,
   NETWORK_INTERFACE_WIFI,
   NETWORK_INTERFACE_RTL8152,
-  NETWORK_INTERFACE_ASIX
+  NETWORK_INTERFACE_ASIX,
+  NETWORK_INTERFACE_ESP
 };
 
 static enum network_interface active_network_interface = NETWORK_INTERFACE_NONE;
@@ -2429,11 +2442,18 @@ bool mcu_hw_wifi_connect(char *ssid, char *key) {
 }
 
 #else
+// without onboard wifi only an esp_wifi adapter on USB provides wifi
 void mcu_hw_wifi_scan(void) {
+#ifdef ENABLE_ESP_WIFI
+  if(esp_wifi_active()) { esp_wifi_scan(); return; }
+#endif
   at_wifi_puts("WiFi not available\r\n");
 }
 
 bool mcu_hw_wifi_connect(char *ssid, char *key) {
+#ifdef ENABLE_ESP_WIFI
+  if(esp_wifi_active()) return esp_wifi_connect(ssid, key);
+#endif
   (void)ssid;
   (void)key;
   at_wifi_puts("WiFi not available\r\n");
@@ -3639,6 +3659,78 @@ void usbh_asix_stop(struct usbh_asix *asix_class)
     if (active_network_interface != NETWORK_INTERFACE_WIFI)
       network_status &= ~(NETWORK_STATUS_UP | NETWORK_STATUS_HAS_ADDR | NETWORK_STATUS_TCP_CONNECTED);
 }
+
+#ifdef ENABLE_NANOPORT
+// the SDK's heap doesn't come with this FreeRTOS function
+size_t xPortGetFreeHeapSize(void)
+{
+  return kfree_size(MM_HEAP_OCRAM_0);
+}
+#endif
+
+#ifdef ENABLE_ESP_WIFI
+// The esp_wifi adapter (esp_wifi.c) uses the same callbacks as the USB
+// ethernet adapters. Unlike these its link goes up and down with the WiFi
+// connection, so DHCP is started whenever the link comes up.
+bool mcu_hw_esp_net_add(struct netif *netif, netif_init_fn init)
+{
+  if (active_network_netif != NULL ||
+      active_network_interface != NETWORK_INTERFACE_NONE) {
+    debugf("Ignoring esp_wifi since another network interface is active");
+    return false;
+  }
+
+  LOCK_TCPIP_CORE();
+  if (!netif_add(netif, IP4_ADDR_ANY4, IP4_ADDR_ANY4, IP4_ADDR_ANY4, NULL, init, tcpip_input)) {
+    UNLOCK_TCPIP_CORE();
+    return false;
+  }
+  netif->name[0] = 'w';
+  netif->name[1] = 'e';
+  active_network_interface = NETWORK_INTERFACE_ESP;
+  active_usb_network_interface = NETWORK_INTERFACE_ESP;
+  active_network_netif = netif;
+  netif_set_link_callback(netif, usbh_lwip_netif_link_callback);
+  netif_set_status_callback(netif, usbh_lwip_netif_status_callback);
+  netif_set_default(netif);
+  netif_set_up(netif);
+  network_status |= NETWORK_STATUS_TCPIP_INIT;
+  UNLOCK_TCPIP_CORE();
+
+  sntp_enable_dhcp_servers();
+  return true;
+}
+
+void mcu_hw_esp_net_link(struct netif *netif, bool up)
+{
+  LOCK_TCPIP_CORE();
+  if (up && !netif_is_link_up(netif)) {
+    netif_set_link_up(netif);
+    if (network_uses_dhcp())
+      dhcp_start(netif);
+  } else if (!up)
+    netif_set_link_down(netif);
+  UNLOCK_TCPIP_CORE();
+}
+
+void mcu_hw_esp_net_remove(struct netif *netif)
+{
+  LOCK_TCPIP_CORE();
+  active_network_netif = NULL;    // a single notification follows below
+  if (network_uses_dhcp()) {
+    dhcp_stop(netif);
+    dhcp_cleanup(netif);
+  }
+  netif_set_down(netif);
+  netif_remove(netif);
+  active_usb_network_interface = NETWORK_INTERFACE_NONE;
+  active_network_interface = NETWORK_INTERFACE_NONE;
+  network_status &= ~(NETWORK_STATUS_UP | NETWORK_STATUS_HAS_ADDR | NETWORK_STATUS_TCP_CONNECTED);
+  UNLOCK_TCPIP_CORE();
+
+  menu_notify_network_disconnected();
+}
+#endif
 
 // BL616 MPU pin mapping
 //

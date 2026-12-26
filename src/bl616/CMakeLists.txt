@@ -41,6 +41,15 @@ sdk_add_compile_definitions(-DCONFIG_CLI_CMD_ENABLE)
 
 target_compile_definitions(app PRIVATE HID_PS2)
 
+# The onboard BL616 of these boards has no wifi enabled (see the Makefile). They
+# use an esp_wifi adapter on USB instead and bridge it (or a USB ethernet
+# adapter) to the NanoMig network card.
+if(TANG_BOARD MATCHES "^(nano20k|nano20k_v3923|primer25k|mega138kpro|console138k)$")
+    # for main.c as well, which is not part of app
+    sdk_add_compile_definitions(-DENABLE_ESP_WIFI -DENABLE_NANOPORT)
+    target_sources(app PRIVATE esp_wifi.c ../nanoport.c)
+endif()
+
 target_sources(app PRIVATE
    	mcu_hw.c
     $ENV{BL_SDK_BASE}/components/net/lwip/lwip/src/apps/sntp/sntp.c
