@@ -89,11 +89,13 @@ See also: [Networking](NETWORKING.md)
 | Built-in WiFi || ✅ ¹ | ✅ | ✅ ² |
 | USB Ethernet | Asix AX88772 (e.g. D-Link DUB-E100) | ✅ | ❌ | ✅ |
 | USB Ethernet | Realtek RTL8152 | ✅ | ❌ | ❌ |
-| USB WiFi | [ESP-Wifi](https://github.com/MiSTle-Dev/esp_wifi) dongle ³ (ESP32-KEY) | ❌ | ❌ | ✅ |
+| USB WiFi | [ESP-Wifi](https://github.com/MiSTle-Dev/esp_wifi) dongle ³ (ESP32-KEY) | ✅ ⁴ | ❌ | ✅ |
+| USB WiFi | [ESP-Wifi](https://github.com/MiSTle-Dev/esp_wifi) dongle with native USB (ESP32-C3 Super Mini, ESP32-S3 stick) | ✅ ⁴ | ❌ | ✅ |
 
 ¹ Needs an antenna. Stand-alone boards like the Sipeed M0S Dock include one, most BL616 integrated on Tang FPGA boards don't.  
 ² Only the `-W` variants (Pico W, Pico 2 W).  
-³ Low speed USB serial device
+³ Low speed USB serial device  
+⁴ Only the BL616 integrated on the Tang Nano 20k, Primer 25k and Mega 138k Pro
 
 ## Related projects
 
