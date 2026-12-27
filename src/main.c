@@ -66,6 +66,11 @@ static void com_task(__attribute__((unused)) void *p ) {
 	debugf("No valid config found, neither on sd card nor in core");
     }
 
+    // with "[SYSTEM] CoreRootFolder=1" in config.ini every core works
+    // in a folder of its own, named like its config
+    if(cfg && inifile_config_get_int("system", "corerootfolder", 0))
+      sdc_set_core_folder(cfg->name);
+
     // process any pending interrupt. Filter out irq 1 which is the
     // FPGA cold boot event which we ignore since we just booted outselves
     sys_handle_interrupts(sys_irq_ctrl(0xff), true);
