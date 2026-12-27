@@ -55,8 +55,8 @@ static bool ini_is_selection(const char *l, size_t len, const char **val, size_t
 }
 
 static char *ini_filename(const char *name) {
-  char *filename = pvPortMalloc(strlen(CARD_MOUNTPOINT) + strlen(name) + 2);  // MP+'/'+name+'\0'
-  strcpy(filename, CARD_MOUNTPOINT);
+  char *filename = pvPortMalloc(strlen(sdc_get_root()) + strlen(name) + 2);  // root+'/'+name+'\0'
+  strcpy(filename, sdc_get_root());
   strcat(filename, "/");
   strcat(filename, name);
   return filename;
@@ -594,6 +594,7 @@ static const struct {
   
   // System
   { "SYSTEM", "LED", CONFIG_TYPE_CHOICE, "blink,on,off" },
+  { "SYSTEM", "COREROOTFOLDER", CONFIG_TYPE_INT, NULL },
   
   { NULL, NULL, 0, NULL }
 };
