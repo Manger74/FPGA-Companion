@@ -1808,6 +1808,17 @@ static void board_sysinit_finish(const void *arg) {
 
 SYSINIT(board_finish, SI_SUB_DRIVERS, SI_ORDER_FOURTH, board_sysinit_finish, NULL);
 
+// without the built-in WiFi nothing else starts the TCP/IP stack, the USB
+// network adapters need it
+#ifndef CONFIG_WIFI6
+static void board_sysinit_net(const void *arg) {
+    (void)arg;
+    _tcpip_init(NULL, NULL);
+}
+
+SYSINIT(board_net, SI_SUB_NET, SI_ORDER_FIRST, board_sysinit_net, NULL);
+#endif
+
 #if defined(MINI20K_BL618) && defined(ENABLE_ROCKER)
 static const uint8_t rocker_pin[] = { PIN_ROCKER_CLICK, PIN_ROCKER_UP, PIN_ROCKER_DOWN };
 static uint8_t rocker_previous_pressed;
